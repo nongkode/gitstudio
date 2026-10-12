@@ -1,3 +1,4 @@
+// Modified for the nongkode/gitstudio fork: extension actions / commit steps (see src/contrib/extensionActions.ts).
 import "./l10n";
 import * as vscode from "vscode";
 import { notice } from "./ui/notify";
@@ -101,6 +102,7 @@ import * as l10n from "@vscode/l10n";
 import { Worker } from "node:worker_threads";
 import { setStagingMath } from "@gitstudio/git-service/stagingMath";
 import { WorkerStagingMath } from "./changes/workerStagingMath";
+import { extensionActions, type ExtensionActionsApi } from "./contrib/extensionActions";
 
 // GitStudio extension entry point.
 //
@@ -119,6 +121,8 @@ import { WorkerStagingMath } from "./changes/workerStagingMath";
  */
 export interface GitStudioApi {
   readonly mergePeer: MergePeerApi;
+  /** Buttons and commit steps other extensions contribute (contrib/extensionActions). */
+  readonly actions: ExtensionActionsApi;
 }
 
 export function activate(context: vscode.ExtensionContext): GitStudioApi {
@@ -206,7 +210,9 @@ export function activate(context: vscode.ExtensionContext): GitStudioApi {
       ownsDiff: isOwnDiff,
       routableDiff: routableIntent,
     },
+    actions: extensionActions.api,
   };
+  context.subscriptions.push(extensionActions.start());
 
   // RepoManager.create activates vscode.git; do it off the activation path so a
   // slow git extension never blocks startup. The views attach as soon as it
