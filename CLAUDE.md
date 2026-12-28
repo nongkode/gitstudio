@@ -1,5 +1,7 @@
 # GitStudio — notes for coding agents
 
+- Read [project.md](project.md) before touching issues. Do not edit it; it comes from the template.
+
 ## Before you push
 
 `npm run verify` runs exactly what CI runs, in CI's order: every workspace's

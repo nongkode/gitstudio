@@ -1,0 +1,720 @@
+name: Project board
+
+# บอร์ด Project ของ repo นี้ ดูแลตัวเองด้วยไฟล์นี้ไฟล์เดียว ไม่มี AI เกี่ยว
+# (คำอธิบายสำหรับคนและ AI ที่ทำงานใน repo อยู่ที่ project.md · ไฟล์นี้คือตัวที่ลงมือ)
+#
+# หลัก
+#   สถานะของงานอยู่ที่ฟิลด์ "สถานะ" ของกล่อง (issue field แบบเลือกอันเดียว ตั้งไว้ครั้งเดียวที่บัญชี ใช้ได้ทุก repo)
+#   บอร์ดตั้ง Column by เป็นฟิลด์นี้ เปลี่ยนฟิลด์เมื่อไรการ์ดย้ายช่องเองทันที ไม่มีตัวย้าย · ลากการ์ดบนบอร์ด ฟิลด์ก็เปลี่ยนตาม
+#   ไฟล์นี้จึงไม่ได้ย้ายการ์ด ทำแค่เรื่องรอบ ๆ ตามรายการข้างล่าง
+#
+# ทำอะไรเองบ้าง
+#   - ยังไม่มีบอร์ดของ repo = ก๊อปจากบอร์ดแม่ (บอร์ดที่ผูกกับ repo ต้นแบบ) ตั้งชื่อเดียวกับ repo แล้วผูกกับ repo
+#     ก๊อปเพราะ GitHub ยังไม่ให้ตั้ง Column by ผ่านคำสั่ง หน้าบอร์ดที่ตั้งไว้ดีแล้วจึงต้องมาจากบอร์ดแม่
+#     หาบอร์ดแม่ไม่เจอ = สร้างบอร์ดเปล่าให้ก่อน แล้วเตือนให้ตั้ง Column by เองหนึ่งครั้ง
+#   - เปิดกล่องใหม่ = กล่องขึ้นบอร์ด ถ้ายังไม่ได้เลือกสถานะ ได้ตัวเลือกแรกของตาราง (ความคิด)
+#   - ปิดกล่อง = ฟิลด์สถานะเป็น เสร็จแล้ว การ์ดจึงไปช่อง เสร็จแล้ว
+#   - เปิดกล่องกลับ = ฟิลด์สถานะกลับเป็นค่าก่อนปิด (หาไม่เจอ = ตัวเลือกแรก)
+#   - ตอนตั้งค่า: ใน repo ที่สร้างจากต้นแบบ ลบป้ายตั้งต้นที่ GitHub แถมมา (bug, enhancement ฯลฯ) เฉพาะอันที่ไม่เคยมีกล่องหรือ pull request ไหนใช้
+#     repo เดิมที่ก๊อปไฟล์นี้ไปใส่ ไม่ลบป้าย
+#     กล่องที่เปิดอยู่และยังไม่มีสถานะได้ตัวเลือกแรก · ถ้ากล่องมีป้ายชื่อเดียวกับตัวเลือกสถานะ (ของเก่าจากระบบป้าย) ได้ตัวเลือกนั้นแทน
+#     กล่องที่ปิดแล้วได้ เสร็จแล้ว · กล่องที่เปิดอยู่ทั้งหมดขึ้นบอร์ด
+#     และเติมคำอธิบายของตัวเลือกสถานะที่ยังว่าง ตามคำว่า about ในตาราง (ตัวเลือกที่มีคำอธิบายอยู่แล้วไม่แตะ ชื่อ สี ลำดับ ไม่แตะ)
+#     ข้อนี้ทำได้เมื่อ BOARD_MOVER มีสิทธิ์ user ด้วย ไม่มีก็แค่เตือน ไม่ล้ม คำอธิบายพิมพ์เองที่ Settings ของบัญชี > Issue fields ได้
+#   ตอนตั้งค่า = ไฟล์นี้ถูกเพิ่มหรือแก้บน branch หลัก หรือกดรันเองที่ Actions > Project board > Run workflow (กดซ้ำได้ ไม่ซ้ำไม่พัง)
+#   - กดรันเอง (Run workflow) ใน repo ที่สร้างจากต้นแบบ และมี BOARD_MOVER แล้ว = ลบ README.md กับ ADD-TO-EXISTING-REPO.md ของต้นแบบออกจาก repo นั้นด้วย
+#     ไม่ลบใน repo ต้นแบบ และไม่ลบ README ที่ repo เขียนเองแล้ว (ดูจากบรรทัดแรกของไฟล์)
+#
+# ต้องมีก่อน
+#   1. ฟิลด์ของกล่องชื่อ "สถานะ" แบบ single select ที่บัญชีเจ้าของ repo (Settings ของบัญชี > Issue fields) ตัวเลือกตามตาราง COLUMNS
+#   2. secret ชื่อ BOARD_MOVER ใน repo (Settings > Secrets and variables > Actions > New repository secret)
+#      = token แบบ classic ของเจ้าของ ติ๊กสิทธิ์ project กับ repo
+#      token ของ Actions เอง (GITHUB_TOKEN) แตะบอร์ด Project ไม่ได้ จึงต้องใช้ token นี้กับเรื่องบอร์ด
+#      เรื่องฟิลด์สถานะของกล่อง (ตั้งค่าเริ่มต้น ปิดแล้วเป็น เสร็จแล้ว) ใช้ token ของ Actions เอง ไม่ต้องรอ secret
+#
+# บอร์ดไหนคือบอร์ดของ repo นี้ (หาเองตอนรัน ไม่ฝัง id ในไฟล์)
+#   1. ถ้าตั้งตัวแปร PROJECT_NUMBER ไว้ (Settings > Secrets and variables > Actions > Variables) ใช้บอร์ดเลขนั้นของเจ้าของ repo
+#   2. ไม่งั้นใช้บอร์ดที่ผูกกับ repo นี้และชื่อเดียวกับ repo · ถ้าผูกอยู่บอร์ดเดียวก็ใช้บอร์ดนั้น
+#   3. ไม่มีเลย = ก๊อปจากบอร์ดแม่
+# บอร์ดแม่คือบอร์ดไหน
+#   บอร์ดที่ผูกกับ repo ต้นแบบที่ repo นี้ถูกสร้างมา · repo ที่ไม่ได้สร้างจากต้นแบบใช้ชื่อใน MASTER_REPO ข้างล่าง
+#   ในตัว repo ต้นแบบเอง บอร์ดของมันคือบอร์ดแม่ ไฟล์นี้ดูแลบอร์ดนั้นเหมือน repo อื่น แต่ไม่ก๊อป
+#   repo ที่อยู่คนละบัญชีกับ repo ต้นแบบ (เช่นในองค์กร) ต้องมีฟิลด์สถานะของบัญชีนั้นเอง
+#   และบอร์ดแม่ของมันคือบอร์ดในบัญชีนั้นที่ชื่อเดียวกับ repo ต้นแบบ ไม่มี = ได้บอร์ดเปล่า
+#
+# แก้ชื่อสถานะหรือคำอธิบาย: แก้ตัวเลือกของฟิลด์ที่ Settings ของบัญชี แล้วแก้ตาราง COLUMNS กับ project.md ให้ตรงกัน
+on:
+  issues:
+    types: [opened, reopened, closed]
+  push:
+    branches: [main, master]
+    paths:
+      - .github/workflows/project-board.yml
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  contents: read
+
+concurrency:
+  group: project-board-${{ github.event.issue.number || 'all' }}
+  cancel-in-progress: false
+
+env:
+  ISSUE_FIELD: สถานะ
+  PROJECT_NUMBER: ${{ vars.PROJECT_NUMBER }}
+  MASTER_REPO: nongkode/repo-template
+  # ตัวเลือกของฟิลด์สถานะ เรียงตามช่องบนบอร์ดจากซ้ายไปขวา
+  #   column = ชื่อตัวเลือก (ต้องตรงกับที่ตั้งไว้ในฟิลด์) · ตัวแรกคือค่าเริ่มต้นของกล่องใหม่
+  #   closed = ตัวเลือกของกล่องที่ปิดแล้ว (มีได้ตัวเดียว)
+  #   about  = ความหมาย ใช้เติมคำอธิบายของตัวเลือกที่ยังว่าง
+  COLUMNS: >-
+    [
+      {"column": "ความคิด",  "about": "แค่ความคิดที่จดไว้ ยังไม่มีรายละเอียด"},
+      {"column": "รอคุย",    "about": "เจ้าของหยิบขึ้นมาแล้วเพราะอยากทำ กำลังคุยรายละเอียดกัน"},
+      {"column": "พร้อมทำ",  "about": "คุยจบแล้ว เจ้าของยังไม่ได้สั่งให้ทำ ยังไม่มีใครเริ่มเอง"},
+      {"column": "รอคิว",    "about": "เจ้าของสั่งให้ทำแล้ว รอคิวว่างตามจำนวนที่เจ้าของกำหนดวันนั้น"},
+      {"column": "กำลังทำ",  "about": "มีคนกำลังทำอยู่จริงตอนนี้"},
+      {"column": "รอรีวิว",   "about": "ทำเสร็จแล้ว เอามาให้เจ้าของตรวจว่าแก้ได้จริง"},
+      {"column": "เสร็จแล้ว", "closed": true, "about": "เจ้าของยืนยันแล้ว กล่องปิดแล้ว"}
+    ]
+
+jobs:
+  board:
+    name: Keep the board and the status field in order
+    if: ${{ github.event_name != 'push' || github.ref_name == github.event.repository.default_branch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Remove GitHub's starter labels nobody uses
+        # ทำเฉพาะใน repo ที่สร้างจากต้นแบบ · ไม่ทำในตัว repo ต้นแบบ และไม่ทำใน repo เดิมที่ก๊อปไฟล์นี้ไปใส่ (ป้ายของ repo นั้นไม่ใช่ของเราจะลบ)
+        if: ${{ github.event_name != 'issues' && !github.event.repository.is_template }}
+        uses: actions/github-script@v8
+        with:
+          script: |
+            // repo นี้สร้างจากต้นแบบหรือเปล่า: GitHub บอกเองว่าสร้างจาก repo ต้นแบบ หรือ README.md ยังเป็นของต้นแบบ อย่างใดอย่างหนึ่ง
+            const master = process.env.MASTER_REPO || '';
+            const masterName = master.split('/')[1] || '';
+            let fromTemplate = false;
+            try {
+              const { data: here } = await github.rest.repos.get({ ...context.repo });
+              const made = here.template_repository && here.template_repository.full_name;
+              fromTemplate = !!made && made.toLowerCase() === master.toLowerCase();
+            } catch (error) {
+              core.info(`อ่านข้อมูล repo ไม่ได้ (${error.message})`);
+            }
+            if (!fromTemplate && masterName) {
+              try {
+                const { data: file } = await github.rest.repos.getContent({ ...context.repo, path: 'README.md' });
+                if (!Array.isArray(file) && file.type === 'file') {
+                  const text = Buffer.from(file.content || '', 'base64').toString('utf8');
+                  const firstLine = (text.split('\n').find((line) => line.trim()) || '').trim();
+                  fromTemplate = firstLine === `# ${masterName}`;
+                }
+              } catch (error) {
+                core.info(`อ่าน README.md ไม่ได้ (${error.message})`);
+              }
+            }
+            if (!fromTemplate) {
+              core.info('repo นี้ไม่ได้สร้างจากต้นแบบ จึงไม่ลบป้ายตั้งต้นของ GitHub');
+              return;
+            }
+            // ดูจากเครื่องหมาย default ที่ GitHub ติดให้ป้ายเอง ป้ายชื่ออื่นไม่ถูกแตะ
+            const existing = await github.paginate(github.rest.issues.listLabelsForRepo, {
+              ...context.repo,
+              per_page: 100,
+            });
+            for (const l of existing) {
+              if (l.default !== true) continue;
+              const { data: used } = await github.rest.issues.listForRepo({
+                ...context.repo,
+                labels: l.name,
+                state: 'all',
+                per_page: 1,
+              });
+              if (used.length) {
+                core.info(`ป้ายตั้งต้น "${l.name}" มีกล่องหรือ pull request ใช้อยู่ ไม่ลบ`);
+                continue;
+              }
+              try {
+                await github.rest.issues.deleteLabel({ ...context.repo, name: l.name });
+                core.notice(`ลบป้ายตั้งต้นของ GitHub ที่ไม่มีใครใช้: "${l.name}"`);
+              } catch (error) {
+                // 404 = มีคนลบไปแล้ว
+                if (error.status !== 404) throw error;
+              }
+            }
+
+      - name: Settle the status field
+        uses: actions/github-script@v8
+        with:
+          script: |
+            // ใช้ token ของ Actions เอง · ตัดสินจากสภาพของกล่องตอนงานรันจริง ไม่ใช่จากเหตุการณ์ที่ปลุกงาน
+            //   กล่องปิดอยู่                    = สถานะเป็นตัวเลือกของกล่องที่ปิด
+            //   กล่องเปิดอยู่ ยังไม่มีสถานะ        = ตัวเลือกแรก
+            //   เพิ่งเปิดกลับ และสถานะยังเป็นของกล่องที่ปิด = ค่าก่อนปิด (หาไม่เจอ = ตัวเลือกแรก)
+            const fieldName = process.env.ISSUE_FIELD;
+            const columns = JSON.parse(process.env.COLUMNS);
+            const first = columns[0].column;
+            const closedName = (columns.find((c) => c.closed) || {}).column;
+            const { owner, repo } = context.repo;
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+            const found = await github.graphql(
+              `query ($owner: String!, $repo: String!) {
+                 repository(owner: $owner, name: $repo) {
+                   issueFields(first: 100) {
+                     nodes { __typename ... on IssueFieldSingleSelect { id name options { id name } } }
+                   }
+                 }
+               }`,
+              { owner, repo },
+            );
+            const field = ((found.repository.issueFields && found.repository.issueFields.nodes) || []).find(
+              (f) => f && f.__typename === 'IssueFieldSingleSelect' && f.name === fieldName,
+            );
+            if (!field) {
+              core.setFailed(
+                `บัญชี ${owner} ยังไม่มีฟิลด์ของกล่องชื่อ "${fieldName}" แบบ single select · สร้างที่ Settings ของบัญชี > Issue fields ` +
+                  `ใส่ตัวเลือก: ${columns.map((c) => c.column).join(', ')} แล้วรันใหม่ที่ Actions > Project board > Run workflow`,
+              );
+              return;
+            }
+            const optionOf = (name) => field.options.find((o) => o.name === name);
+            const lacking = columns.filter((c) => !optionOf(c.column)).map((c) => c.column);
+            if (lacking.length) core.warning(`ฟิลด์ "${fieldName}" ยังไม่มีตัวเลือก: ${lacking.join(', ')} · เพิ่มที่ Settings ของบัญชี > Issue fields`);
+
+            const VALUES = `issueFieldValues(first: 50) {
+              nodes { __typename ... on IssueFieldSingleSelectValue { name field { ... on IssueFieldSingleSelect { name } } } }
+            }`;
+            const valueOf = (issue) => {
+              const mine = (issue.issueFieldValues.nodes || []).find((v) => v && v.field && v.field.name === fieldName);
+              return mine ? mine.name : null;
+            };
+            const setValue = async (issue, name) => {
+              const option = optionOf(name);
+              if (!option) {
+                core.warning(`#${issue.number}: จะตั้ง ${fieldName} เป็น "${name}" แต่ฟิลด์ไม่มีตัวเลือกนี้`);
+                return false;
+              }
+              await github.graphql(
+                `mutation ($issue: ID!, $field: ID!, $option: ID!) {
+                   setIssueFieldValue(input: { issueId: $issue, issueFields: [{ fieldId: $field, singleSelectOptionId: $option }] }) {
+                     clientMutationId
+                   }
+                 }`,
+                { issue: issue.id, field: field.id, option: option.id },
+              );
+              return true;
+            };
+
+            // งานจากกล่องเดียว
+            if (context.eventName === 'issues') {
+              const result = await github.graphql(
+                `query ($owner: String!, $repo: String!, $number: Int!) {
+                   repository(owner: $owner, name: $repo) {
+                     issue(number: $number) {
+                       id number state
+                       ${VALUES}
+                       timelineItems(last: 100, itemTypes: [ISSUE_FIELD_CHANGED_EVENT]) {
+                         nodes {
+                           ... on IssueFieldChangedEvent {
+                             previousValue newValue
+                             issueField { ... on IssueFieldSingleSelect { name } }
+                           }
+                         }
+                       }
+                     }
+                   }
+                 }`,
+                { owner, repo, number: context.payload.issue.number },
+              );
+              const issue = result.repository.issue;
+              const now = valueOf(issue);
+              let want = null;
+              let why = '';
+              if (issue.state === 'CLOSED') {
+                if (closedName && now !== closedName) {
+                  want = closedName;
+                  why = 'ปิดกล่องแล้ว';
+                }
+              } else if (!now) {
+                want = first;
+                why = 'ยังไม่ได้เลือกสถานะ';
+              } else if (context.payload.action === 'reopened' && now === closedName) {
+                const changes = (issue.timelineItems.nodes || []).filter(
+                  (e) => e && e.issueField && e.issueField.name === fieldName && e.newValue === closedName,
+                );
+                const before = changes.length ? changes[changes.length - 1].previousValue : null;
+                want = before && before !== closedName && optionOf(before) ? before : first;
+                why = 'เปิดกล่องกลับ';
+              }
+              if (want && (await setValue(issue, want))) {
+                core.notice(`#${issue.number}: ${why} -> ${fieldName} = "${want}"`);
+              }
+              return;
+            }
+
+            // ตอนตั้งค่า: ไล่ทุกกล่องของ repo
+            //   กล่องเปิด ยังไม่มีสถานะ = ถ้ามีป้ายชื่อเดียวกับตัวเลือกสถานะ (ของเก่าจากระบบป้าย) ได้ตัวเลือกนั้น · ไม่มีป้ายแบบนั้น = ตัวเลือกแรก
+            //   กล่องปิด = ตัวเลือกของกล่องที่ปิด
+            //   กล่องที่มีสถานะแล้วไม่ถูกแตะ จึงรันซ้ำได้ · ป้ายไม่ถูกลบ
+            const openNames = columns.filter((c) => !c.closed).map((c) => c.column);
+            let after = null;
+            const done = { first: 0, label: 0, closed: 0 };
+            const failed = [];
+            let failedInRow = 0;
+            scan: do {
+              const page = await github.graphql(
+                `query ($owner: String!, $repo: String!, $after: String) {
+                   repository(owner: $owner, name: $repo) {
+                     issues(first: 50, after: $after) {
+                       pageInfo { hasNextPage endCursor }
+                       nodes { id number state labels(first: 100) { nodes { name } } ${VALUES} }
+                     }
+                   }
+                 }`,
+                { owner, repo, after },
+              );
+              const list = page.repository.issues;
+              for (const issue of list.nodes) {
+                if (!issue) continue;
+                const now = valueOf(issue);
+                let want = null;
+                let kind = null;
+                if (issue.state === 'CLOSED') {
+                  if (closedName && now !== closedName) [want, kind] = [closedName, 'closed'];
+                } else if (!now) {
+                  const labels = ((issue.labels && issue.labels.nodes) || []).map((l) => l && l.name);
+                  // มีป้ายสถานะเกินหนึ่งอัน = เอาอันที่อยู่ขวาสุดของตาราง
+                  const fromLabel = openNames.filter((n) => labels.includes(n)).pop();
+                  [want, kind] = fromLabel ? [fromLabel, 'label'] : [first, 'first'];
+                }
+                if (!want) continue;
+                try {
+                  if (await setValue(issue, want)) done[kind] += 1;
+                  failedInRow = 0;
+                } catch (error) {
+                  failed.push(`#${issue.number}: ${error.message}`);
+                  failedInRow += 1;
+                  if (failedInRow >= 5) break scan;
+                }
+                // เว้นจังหวะ กัน GitHub บีบความถี่ตอนมีหลายร้อยกล่อง
+                await wait(700);
+              }
+              after = list.pageInfo.hasNextPage ? list.pageInfo.endCursor : null;
+            } while (after);
+            if (done.label) core.notice(`กล่องที่เปิดอยู่ ${done.label} กล่อง ได้ ${fieldName} ตามป้ายสถานะเดิมของกล่อง`);
+            if (done.first) core.notice(`กล่องที่เปิดอยู่และยังไม่มีสถานะ ${done.first} กล่อง ได้ ${fieldName} = "${first}"`);
+            if (done.closed) core.notice(`กล่องที่ปิดแล้ว ${done.closed} กล่อง ได้ ${fieldName} = "${closedName}"`);
+            if (failed.length) {
+              for (const line of failed.slice(0, 20)) core.warning(line);
+              core.setFailed(`ตั้ง ${fieldName} ไม่สำเร็จ ${failed.length} กล่อง${failedInRow >= 5 ? ' (พลาดติดกันห้ากล่อง จึงหยุดก่อน)' : ''} · รันใหม่ได้ที่ Actions > Project board > Run workflow กล่องที่ตั้งแล้วไม่ถูกแตะซ้ำ`);
+            }
+
+      - name: Check BOARD_MOVER is set
+        id: token
+        env:
+          # ชื่อ secret คือ BOARD_MOVER · repo ที่เคยใส่ไว้ในชื่อเก่า PROJECT_TOKEN ยังใช้ได้
+          BOARD_MOVER: ${{ secrets.BOARD_MOVER || secrets.PROJECT_TOKEN }}
+        run: |
+          if [ -n "$BOARD_MOVER" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          how="ตั้งที่ Settings > Secrets and variables > Actions > New repository secret (token แบบ classic ติ๊ก project กับ repo) ดูวิธีใน README.md"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            echo "::warning::ยังไม่มี secret BOARD_MOVER บอร์ดจึงยังไม่ถูกสร้าง · ใส่แล้วบอร์ดจะเกิดเองตอนเปิดกล่องแรก หรือกดรันที่ Actions > Project board > Run workflow · $how"
+            exit 0
+          fi
+          echo "::error::ยังไม่ได้ตั้ง secret BOARD_MOVER กล่องจึงยังไม่ขึ้นบอร์ด (ฟิลด์สถานะของกล่องตั้งให้แล้ว) · $how"
+          exit 1
+
+      - name: Set up the board and put the issues on it
+        if: ${{ steps.token.outputs.ok == 'true' }}
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ secrets.BOARD_MOVER || secrets.PROJECT_TOKEN }}
+          script: |
+            const columns = JSON.parse(process.env.COLUMNS);
+            const fieldName = process.env.ISSUE_FIELD;
+            const boardNumber = Number(process.env.PROJECT_NUMBER || 0);
+            const { owner, repo } = context.repo;
+            const oneIssue = context.eventName === 'issues';
+
+            // เทียบชื่อ: ไม่สนตัวพิมพ์เล็กใหญ่ เว้นวรรค/ขีด/ขีดล่างถือว่าเหมือนกัน
+            const norm = (s) => String(s).toLowerCase().replace(/[\s_-]+/g, ' ').trim();
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            const tokenHint = (error) =>
+              /scope|not accessible|credentials|permission|forbidden|unauthorized/i.test(error.message || '')
+                ? ' · เช็กว่า BOARD_MOVER เป็น token แบบ classic ที่ติ๊ก project กับ repo และยังไม่หมดอายุ'
+                : '';
+            const BOARD = `id number title url closed`;
+            const byNumber = (a, b) => a.number - b.number;
+            const openBoards = (nodes) => (nodes || []).filter((p) => p && !p.closed).sort(byNumber);
+
+            // 1) อ่าน repo บอร์ดที่ผูกกับ repo และฟิลด์สถานะ
+            let home;
+            try {
+              const result = await github.graphql(
+                `query ($owner: String!, $repo: String!) {
+                   repository(owner: $owner, name: $repo) {
+                     id
+                     owner { id login }
+                     templateRepository { nameWithOwner }
+                     projectsV2(first: 50) { nodes { ${BOARD} } }
+                     issueFields(first: 100) {
+                       nodes { __typename ... on IssueFieldSingleSelect { id name options { id name description color priority } } }
+                     }
+                   }
+                 }`,
+                { owner, repo },
+              );
+              home = result.repository;
+            } catch (error) {
+              core.setFailed(`อ่าน repo กับบอร์ดของ ${owner}/${repo} ไม่ได้: ${error.message}${tokenHint(error)}`);
+              return;
+            }
+            const issueField = ((home.issueFields && home.issueFields.nodes) || []).find(
+              (f) => f && f.__typename === 'IssueFieldSingleSelect' && f.name === fieldName,
+            );
+
+            // 2) ตอนตั้งค่า: เติมคำอธิบายของตัวเลือกสถานะที่ยังว่าง (ชื่อ สี ลำดับ คงเดิม · พลาดก็ไม่เป็นไร พิมพ์เองได้)
+            if (!oneIssue && issueField) {
+              const about = (name) => (columns.find((c) => c.column === name) || {}).about || '';
+              const todo = issueField.options.filter((o) => !o.description && about(o.name));
+              if (todo.length) {
+                try {
+                  const options = issueField.options.map((o, i) => ({
+                    name: o.name,
+                    color: o.color,
+                    priority: o.priority === null || o.priority === undefined ? i + 1 : o.priority,
+                    description: o.description || about(o.name),
+                  }));
+                  const updated = await github.graphql(
+                    `mutation ($id: ID!, $options: [IssueFieldSingleSelectOptionInput!]) {
+                       updateIssueField(input: { id: $id, options: $options }) {
+                         issueField { ... on IssueFieldSingleSelect { options { id name } } }
+                       }
+                     }`,
+                    { id: issueField.id, options },
+                  );
+                  const now = (updated.updateIssueField.issueField && updated.updateIssueField.issueField.options) || [];
+                  const kept = issueField.options.every((o) => now.some((n) => n.id === o.id && n.name === o.name));
+                  core.notice(`เติมคำอธิบายให้ตัวเลือกของฟิลด์ "${fieldName}": ${todo.map((o) => o.name).join(', ')}`);
+                  if (!kept) {
+                    core.warning(
+                      `GitHub ออกรหัสใหม่ให้ตัวเลือกของฟิลด์ "${fieldName}" ตอนเติมคำอธิบาย กล่องที่เลือกสถานะไว้แล้วอาจต้องเลือกใหม่ และบอร์ดอาจต้องตั้ง Column by ใหม่ ลองเปิดดู`,
+                    );
+                  }
+                } catch (error) {
+                  core.warning(
+                    `เติมคำอธิบายของตัวเลือกฟิลด์ "${fieldName}" ไม่ได้ (${error.message}) · token นี้อาจตั้งค่าฟิลด์ของบัญชีไม่ได้ ` +
+                      `พิมพ์เองได้ที่ Settings ของบัญชี > Issue fields > ${fieldName} · คำอธิบายอยู่ในตาราง COLUMNS และ project.md`,
+                  );
+                }
+              }
+            }
+
+            // 3) เลือกบอร์ดของ repo นี้ ไม่มีก็ก๊อปจากบอร์ดแม่
+            let board = null;
+            let created = false;
+            let copiedFrom = null;
+            if (boardNumber) {
+              try {
+                const result = await github.graphql(
+                  `query ($owner: String!, $number: Int!) {
+                     repositoryOwner(login: $owner) {
+                       ... on ProjectV2Owner { projectV2(number: $number) { ${BOARD} } }
+                     }
+                   }`,
+                  { owner, number: boardNumber },
+                );
+                board = result.repositoryOwner && result.repositoryOwner.projectV2;
+              } catch (error) {
+                core.setFailed(`หาบอร์ดเลข ${boardNumber} ของ ${owner} (ตัวแปร PROJECT_NUMBER) ไม่เจอ: ${error.message}${tokenHint(error)}`);
+                return;
+              }
+              if (!board) {
+                core.setFailed(`หาบอร์ดเลข ${boardNumber} ของ ${owner} (ตัวแปร PROJECT_NUMBER) ไม่เจอ`);
+                return;
+              }
+            } else {
+              const linked = openBoards(home.projectsV2.nodes);
+              const named = linked.filter((p) => norm(p.title) === norm(repo));
+              if (named.length) {
+                board = named[0];
+              } else if (linked.length === 1) {
+                board = linked[0];
+              } else if (linked.length > 1) {
+                const names = linked.map((p) => `"${p.title}" (เลข ${p.number})`).join(', ');
+                core.setFailed(`repo นี้ผูกกับบอร์ดหลายอัน: ${names} และไม่มีอันไหนชื่อ "${repo}" · ตั้งตัวแปร PROJECT_NUMBER เป็นเลขของบอร์ดที่จะใช้ (Settings > Secrets and variables > Actions > Variables)`);
+                return;
+              }
+
+              // หาบอร์ดชื่อนี้ของเจ้าของที่ยังไม่ได้ผูกกับ repo ไหน (ใช้ทั้งกับ repo นี้เอง และกับบอร์ดแม่)
+              const ownedBoardNamed = async (login, title) => {
+                const result = await github.graphql(
+                  `query ($login: String!, $title: String!) {
+                     repositoryOwner(login: $login) {
+                       ... on ProjectV2Owner { projectsV2(first: 20, query: $title) { nodes { ${BOARD} } } }
+                     }
+                   }`,
+                  { login, title },
+                );
+                const nodes = (result.repositoryOwner && result.repositoryOwner.projectsV2.nodes) || [];
+                return openBoards(nodes).filter((p) => norm(p.title) === norm(title))[0] || null;
+              };
+              const link = (projectId) =>
+                github.graphql(
+                  `mutation ($project: ID!, $repository: ID!) {
+                     linkProjectV2ToRepository(input: { projectId: $project, repositoryId: $repository }) {
+                       clientMutationId
+                     }
+                   }`,
+                  { project: projectId, repository: home.id },
+                );
+
+              if (!board) {
+                // บอร์ดชื่อเดียวกับ repo ที่ยังไม่ได้ผูก (เช่นการตั้งค่ารอบก่อนค้างกลางทาง หรือสร้างเองไว้ก่อน) = ใช้อันนั้น ไม่สร้างซ้ำ
+                try {
+                  board = await ownedBoardNamed(owner, repo);
+                  if (board) {
+                    await link(board.id);
+                    core.notice(`เจอบอร์ด "${board.title}" ที่ยังไม่ได้ผูกกับ repo นี้ ผูกให้แล้ว: ${board.url}`);
+                  }
+                } catch (error) {
+                  if (board) core.warning(`ผูกบอร์ด "${board.title}" กับ repo ไม่สำเร็จ (${error.message}) ยังใช้บอร์ดนี้ต่อได้`);
+                  else core.info(`ค้นบอร์ดชื่อ "${repo}" ของ ${owner} ไม่ได้ (${error.message})`);
+                }
+              }
+
+              if (!board) {
+                // หาบอร์ดแม่: บอร์ดที่ผูกกับ repo ต้นแบบ (ชื่อเดียวกับ repo ต้นแบบก่อน ไม่งั้นถ้าผูกอยู่บอร์ดเดียวก็อันนั้น)
+                let master = null;
+                let masterRepo = (home.templateRepository && home.templateRepository.nameWithOwner) || process.env.MASTER_REPO || '';
+                if (norm(masterRepo) === norm(`${owner}/${repo}`)) masterRepo = '';
+                const [masterOwner, masterName] = masterRepo.includes('/') ? masterRepo.split('/') : ['', ''];
+                // repo อยู่คนละบัญชีกับ repo ต้นแบบ (เช่นอยู่ในองค์กร): ฟิลด์สถานะเป็นของบัญชีใครบัญชีมัน บอร์ดของบัญชีอื่นจึงก๊อปมาใช้ไม่ได้
+                //   บอร์ดแม่ของบัญชีนั้น = บอร์ดในบัญชีเดียวกับ repo นี้ ที่ชื่อเดียวกับ repo ต้นแบบ
+                const otherAccount = !!masterOwner && masterOwner.toLowerCase() !== owner.toLowerCase();
+                if (otherAccount) {
+                  try {
+                    master = await ownedBoardNamed(owner, masterName);
+                  } catch (error) {
+                    core.info(`ค้นบอร์ดแม่ชื่อ "${masterName}" ของ ${owner} ไม่ได้ (${error.message})`);
+                  }
+                } else if (masterOwner) {
+                  try {
+                    const result = await github.graphql(
+                      `query ($owner: String!, $repo: String!) {
+                         repository(owner: $owner, name: $repo) { projectsV2(first: 50) { nodes { ${BOARD} } } }
+                       }`,
+                      { owner: masterOwner, repo: masterName },
+                    );
+                    const boards = openBoards(result.repository && result.repository.projectsV2.nodes);
+                    master = boards.filter((p) => norm(p.title) === norm(masterName))[0] || (boards.length === 1 ? boards[0] : null);
+                    if (!master) master = await ownedBoardNamed(masterOwner, masterName);
+                  } catch (error) {
+                    core.info(`อ่านบอร์ดแม่จาก ${masterRepo} ไม่ได้ (${error.message})`);
+                  }
+                }
+
+                try {
+                  let newId;
+                  if (master) {
+                    const made = await github.graphql(
+                      `mutation ($project: ID!, $ownerId: ID!, $title: String!) {
+                         copyProjectV2(input: { projectId: $project, ownerId: $ownerId, title: $title }) {
+                           projectV2 { id }
+                         }
+                       }`,
+                      { project: master.id, ownerId: home.owner.id, title: repo },
+                    );
+                    newId = made.copyProjectV2.projectV2.id;
+                    copiedFrom = master;
+                    try {
+                      await link(newId);
+                    } catch (error) {
+                      core.warning(`ผูกบอร์ดใหม่กับ repo ไม่สำเร็จ (${error.message}) บอร์ดยังใช้ได้ แต่จะไม่ขึ้นในแท็บ Projects ของ repo จนกว่าจะผูกเอง`);
+                    }
+                  } else {
+                    const made = await github.graphql(
+                      `mutation ($ownerId: ID!, $repository: ID!, $title: String!) {
+                         createProjectV2(input: { ownerId: $ownerId, repositoryId: $repository, title: $title }) {
+                           projectV2 { id }
+                         }
+                       }`,
+                      { ownerId: home.owner.id, repository: home.id, title: repo },
+                    );
+                    newId = made.createProjectV2.projectV2.id;
+                  }
+                  // รอให้ GitHub ใส่ของในบอร์ดใหม่ให้ครบก่อนอ่าน
+                  await wait(4000);
+                  const result = await github.graphql(`query ($id: ID!) { node(id: $id) { ... on ProjectV2 { ${BOARD} } } }`, { id: newId });
+                  board = result.node;
+                  created = true;
+                  core.notice(
+                    master
+                      ? `ก๊อปบอร์ดแม่ "${master.title}" มาเป็นบอร์ด "${board.title}" ของ repo นี้แล้ว: ${board.url}`
+                      : `หาบอร์ดแม่ไม่เจอ สร้างบอร์ดเปล่า "${board.title}" ให้ repo นี้แล้ว: ${board.url}` +
+                          (otherAccount ? ` · อยากให้บอร์ดใหม่ของ ${owner} มาพร้อมหน้าที่ตั้งไว้แล้ว ให้มีบอร์ดชื่อ "${masterName}" ในบัญชี ${owner} ที่ตั้ง Column by เป็น ${fieldName}` : ''),
+                  );
+                } catch (error) {
+                  core.setFailed(`สร้างบอร์ดของ ${owner}/${repo} ไม่สำเร็จ: ${error.message}${tokenHint(error)}`);
+                  return;
+                }
+              }
+            }
+
+            // 4) บอร์ดใหม่ หรือตอนตั้งค่า: ให้บอร์ดมีฟิลด์สถานะ และดูว่ามีหน้าที่เรียงช่องตามฟิลด์นี้หรือยัง
+            //    (GitHub ยังไม่ให้ตั้ง Column by ผ่านคำสั่ง ถ้ายังไม่มี จึงเตือนให้กดเองหนึ่งครั้ง)
+            if (created || !oneIssue) {
+              try {
+                const read = () =>
+                  github.graphql(
+                    `query ($id: ID!) {
+                       node(id: $id) {
+                         ... on ProjectV2 {
+                           fields(first: 100) { nodes { ... on ProjectV2FieldCommon { id name } } }
+                           views(first: 20) {
+                             nodes {
+                               id name layout
+                               verticalGroupByFields(first: 10) { nodes { ... on ProjectV2FieldCommon { id name } } }
+                             }
+                           }
+                         }
+                       }
+                     }`,
+                    { id: board.id },
+                  );
+                let look = (await read()).node;
+                const hasField = () => look.fields.nodes.some((f) => f && f.name === fieldName);
+                if (!hasField() && issueField) {
+                  await github.graphql(
+                    `mutation ($project: ID!, $field: ID!) {
+                       createProjectV2IssueField(input: { projectId: $project, issueFieldId: $field }) { clientMutationId }
+                     }`,
+                    { project: board.id, field: issueField.id },
+                  );
+                  core.notice(`เพิ่มฟิลด์ "${fieldName}" เข้าบอร์ด "${board.title}"`);
+                  look = (await read()).node;
+                }
+                const views = look.views.nodes.filter(Boolean);
+                if (created && !copiedFrom) {
+                  // บอร์ดเปล่า: ให้หน้าแรกเป็นแบบ Board ไว้ก่อน
+                  const firstView = views[0];
+                  if (firstView && firstView.layout !== 'BOARD_LAYOUT') {
+                    await github.graphql(
+                      `mutation ($view: ID!) {
+                         updateProjectV2View(input: { viewId: $view, name: "Board", layout: BOARD_LAYOUT }) { projectV2View { id } }
+                       }`,
+                      { view: firstView.id },
+                    );
+                  }
+                }
+                const grouped = views.filter(
+                  (v) => v.layout === 'BOARD_LAYOUT' && v.verticalGroupByFields && v.verticalGroupByFields.nodes.some((f) => f && f.name === fieldName),
+                );
+                if (grouped.length) {
+                  core.notice(`บอร์ด "${board.title}": หน้า "${grouped[0].name}" เรียงช่องตามฟิลด์ "${fieldName}" แล้ว`);
+                } else {
+                  core.warning(
+                    `บอร์ด "${board.title}" ยังไม่มีหน้าแบบ Board ที่เรียงช่องตามฟิลด์ "${fieldName}" · เปิด ${board.url} กด View > Column by > ${fieldName} แล้วกด Save หนึ่งครั้ง (GitHub ยังไม่ให้ตั้งค่านี้ผ่านคำสั่ง)`,
+                  );
+                }
+              } catch (error) {
+                core.warning(`เช็กหน้าของบอร์ด "${board.title}" ไม่ได้ (${error.message}) · เปิด ${board.url} ดูว่าหน้าแรกเรียงช่องตามฟิลด์ "${fieldName}" หรือยัง`);
+              }
+            }
+
+            // 5) เอากล่องขึ้นบอร์ด (อยู่แล้ว = ได้การ์ดใบเดิม ไม่ซ้ำ) · การ์ดไปช่องไหน บอร์ดดูจากฟิลด์สถานะเอง
+            const add = (nodeId) =>
+              github.graphql(
+                `mutation ($project: ID!, $content: ID!) {
+                   addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } }
+                 }`,
+                { project: board.id, content: nodeId },
+              );
+            if (oneIssue) {
+              try {
+                await add(context.payload.issue.node_id);
+                core.notice(`#${context.payload.issue.number} อยู่บนบอร์ด "${board.title}" แล้ว`);
+              } catch (error) {
+                core.setFailed(`เอา #${context.payload.issue.number} ขึ้นบอร์ด "${board.title}" ไม่สำเร็จ: ${error.message}${tokenHint(error)}`);
+                return;
+              }
+              // บอร์ดเพิ่งเกิดจากงานนี้ = เอากล่องที่เปิดอยู่ทั้งหมดขึ้นต่อ ไม่งั้นจบแค่นี้
+              if (!created) return;
+            }
+
+            const issues = await github.paginate(github.rest.issues.listForRepo, { owner, repo, state: 'open', per_page: 100 });
+            let added = 0;
+            const failed = [];
+            for (const issue of issues) {
+              if (issue.pull_request) continue;
+              if (oneIssue && issue.number === context.payload.issue.number) continue;
+              try {
+                await add(issue.node_id);
+                added += 1;
+              } catch (error) {
+                failed.push(`#${issue.number}: ${error.message}`);
+                core.warning(failed[failed.length - 1]);
+              }
+              // เว้นจังหวะ กัน GitHub บีบความถี่ตอนมีหลายสิบกล่อง
+              await wait(300);
+            }
+            core.notice(`บอร์ด "${board.title}": กล่องที่เปิดอยู่ขึ้นบอร์ดครบ ${added} กล่อง · พลาด ${failed.length} กล่อง · ${board.url}`);
+            if (failed.length) core.setFailed(`เอากล่องขึ้นบอร์ดไม่สำเร็จ ${failed.length} กล่อง ดูรายชื่อใน log แล้วรันใหม่ได้`);
+
+      - name: Remove the template's setup files from a repo made from the template
+        # เฉพาะตอนกดรันเอง และหลังเรื่องบอร์ดข้างบนผ่านแล้ว · ไม่ทำใน repo ต้นแบบ
+        # ลบเฉพาะไฟล์ที่ยังเป็นของต้นแบบ (ดูจากบรรทัดแรก) README ที่ repo เขียนเองแล้วไม่ถูกแตะ
+        if: ${{ github.event_name == 'workflow_dispatch' && steps.token.outputs.ok == 'true' && !github.event.repository.is_template }}
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ secrets.BOARD_MOVER || secrets.PROJECT_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const master = process.env.MASTER_REPO || '';
+            const masterName = master.split('/')[1] || '';
+            if (!masterName || `${owner}/${repo}`.toLowerCase() === master.toLowerCase()) {
+              core.info('repo นี้คือ repo ต้นแบบ ไม่ลบไฟล์ตั้งค่า');
+              return;
+            }
+            const branch = context.payload.repository.default_branch;
+            // ไฟล์ของต้นแบบที่ repo ใหม่ไม่ต้องเก็บ และบรรทัดแรกที่บอกว่ายังเป็นของต้นแบบ
+            const files = [
+              { path: 'README.md', firstLine: `# ${masterName}` },
+              { path: 'ADD-TO-EXISTING-REPO.md', firstLine: '# Add this board system to an existing repo' },
+            ];
+            for (const want of files) {
+              let file;
+              try {
+                ({ data: file } = await github.rest.repos.getContent({ owner, repo, path: want.path, ref: branch }));
+              } catch (error) {
+                if (error.status === 404) core.info(`ไม่มี ${want.path} ให้ลบแล้ว`);
+                else core.warning(`อ่าน ${want.path} ไม่ได้ (${error.message}) จึงไม่ลบ`);
+                continue;
+              }
+              if (Array.isArray(file) || file.type !== 'file') continue;
+              const text = Buffer.from(file.content || '', 'base64').toString('utf8');
+              const firstLine = (text.split('\n').find((line) => line.trim()) || '').trim();
+              if (firstLine !== want.firstLine) {
+                core.info(`${want.path} ไม่ใช่ของต้นแบบแล้ว (บรรทัดแรก: "${firstLine}") ไม่ลบ`);
+                continue;
+              }
+              try {
+                await github.rest.repos.deleteFile({
+                  owner,
+                  repo,
+                  path: want.path,
+                  sha: file.sha,
+                  branch,
+                  message: `Remove the template's ${want.path}`,
+                });
+                core.notice(`ลบ ${want.path} ของต้นแบบออกจาก repo นี้แล้ว · ยังอ่านได้ที่ ${master}`);
+              } catch (error) {
+                core.warning(`ลบ ${want.path} ไม่สำเร็จ (${error.message}) · ลบเองได้ที่หน้าไฟล์ใน GitHub`);
+              }
+            }
