@@ -38,6 +38,7 @@ import type { Change } from "../git/git";
 import { getNonce } from "../webview/html";
 import {
   promptConfirm,
+  promptInput,
   promptPick,
   type DialogHost,
   type DialogResult,
@@ -56,8 +57,11 @@ import {
   relativePath,
   ChangeFileNode,
   statusLetter,
+  type ChangeDiffOpened,
   type GroupKind,
 } from "./changesView";
+import { ActiveFileTracker } from "../graph/activeFile";
+import { followTabs } from "../graph/activeFileTabs";
 import {
   collectCommits,
   collectCompareFiles,
@@ -82,7 +86,19 @@ import {
   type StashOutcome,
 } from "../views/stashesView";
 import { l10nWebviewScript } from "@gitstudio/l10n/index";
-import { openWithoutRouting } from "@gitstudio/merge-vscode/ownDiffs";
+import {
+  addChangelist,
+  changelistNameProblem,
+  deleteChangelist,
+  emptyChangelists,
+  forgetPaths,
+  isParked,
+  moveToChangelist,
+  parkedAmong,
+  renameChangelist,
+  type ChangelistState,
+} from "@gitstudio/git-service/Changelists";
+import { openDiff } from "../merge/diffPlaces";
 
 // The unified Commit window: ONE WebviewView ("Commit", viewId gitstudio.commit)
 // that renders BOTH the commit message box AND the working-tree changes —
@@ -170,6 +186,29 @@ interface StatePayload {
    * are none (no group).
    */
   stashes?: StashRow[];
+  /**
+   * The repository's named changelists (#122), in the order they were made.
+   * The default changelist is implicit (Unstaged / Changes) and not listed.
+   */
+  changelists: { id: string; name: string }[];
+  /**
+   * Which changelist each changed file is parked in — only the changed files
+   * that are in one. A parked file is left out of Stage All, Commit all and
+   * Discard All, and is staged only by hand.
+   */
+  parked: Record<string, string>;
+  /**
+   * The file whose diff, opened from this list, is open in the editor (#165):
+   * its row is lit. `kind` is the group it was opened from (a file both
+   * staged and unstaged has a row in each). Absent when none is.
+   */
+  activeFile?: ActiveFilePayload;
+}
+
+/** A row of the list by the group its diff was opened from, and its path. */
+interface ActiveFilePayload {
+  kind: GroupKind;
+  path: string;
 }
 
 interface FromWebview {
@@ -221,6 +260,10 @@ interface FromWebview {
     | "stashOpenFile"
     | "stashOpenAll"
     | "stashReadFiles"
+    | "moveToChangelist"
+    | "newChangelist"
+    | "renameChangelist"
+    | "deleteChangelist"
     | "dialogResult";
   /**
    * A full sha: the stash (stashAct, stashFiles, stashOpenFile, stashOpenAll,
@@ -236,6 +279,8 @@ interface FromWebview {
   dialogValue?: string | string[];
   /** A pick's or a confirm's checked options ("Also delete the branch"). */
   dialogOptions?: string[];
+  /** A pick answered by a row's button: the button's id. */
+  dialogButton?: string;
   path?: string;
   /** Original path for a renamed file (push-modal file diff). */
   oldPath?: string;
@@ -271,6 +316,11 @@ interface FromWebview {
   parent?: string;
   /** openPushCommitFile: git's letter for what the commit did to the file. */
   status?: string;
+  /**
+   * A changelist id (moveToChangelist / renameChangelist / deleteChangelist).
+   * For moveToChangelist, "" is the default changelist and absent means "ask".
+   */
+  list?: string;
 }
 
 /**
@@ -438,6 +488,13 @@ export class CommitViewProvider
   private refsCache: { root: string; at: number; refs: GitRef[]; remotes: string[] } | undefined;
   private static readonly REFS_TTL_MS = 1500;
 
+  /**
+   * The diffs this list opened, and which one is open now in each repository
+   * (#165) — the Commit Graph's details pane's tracker (#158), the same
+   * decision over the same tabs. Its `sha` is the row's group here.
+   */
+  private readonly openDiffs = new ActiveFileTracker();
+
   constructor(
     /** For opening the branded Monaco diff panel from the push modal. */
     private readonly context: vscode.ExtensionContext,
@@ -453,6 +510,8 @@ export class CommitViewProvider
     private readonly merge?: ChangesMergeHooks,
   ) {
     this.disposables.push(this.repos.onDidChange(() => void this.pushState()));
+    // A diff of the list's switched to, replaced or closed: its row's light follows (#165).
+    this.disposables.push(followTabs(this.openDiffs, () => this.postActiveFile()));
     // The staging model is a setting, and the toolbar toggle is a shortcut to
     // it. Without this, changing it in the Settings UI leaves the view showing
     // the other model until something unrelated happens to refresh it.
@@ -699,6 +758,7 @@ export class CommitViewProvider
     id: string | undefined,
     value: string | string[] | undefined,
     options?: unknown,
+    button?: unknown,
   ): void {
     if (!id) {
       return;
@@ -709,7 +769,15 @@ export class CommitViewProvider
     }
     this.dialogWaiters.delete(id);
     const checked = Array.isArray(options) ? options.filter((o): o is string => typeof o === "string") : undefined;
-    resolve(value === undefined ? undefined : checked ? { value, options: checked } : { value });
+    if (value === undefined) {
+      resolve(undefined);
+      return;
+    }
+    resolve({
+      value,
+      ...(checked ? { options: checked } : {}),
+      ...(typeof button === "string" && button ? { button } : {}),
+    });
   }
 
   /** Settle every pending dialog as dismissed (view reloaded or disposed). */
@@ -784,7 +852,7 @@ export class CommitViewProvider
         await this.pushState(!!msg.amend);
         return;
       case "dialogResult":
-        this.resolveDialog(msg.dialogId, msg.dialogValue, msg.dialogOptions);
+        this.resolveDialog(msg.dialogId, msg.dialogValue, msg.dialogOptions, msg.dialogButton);
         return;
       case "branchAction":
         await this.handleBranchAction(msg);
@@ -965,6 +1033,18 @@ export class CommitViewProvider
         }
         break;
       }
+      case "moveToChangelist":
+        await this.doMoveToChangelist(msg.paths ?? [], msg.list);
+        return;
+      case "newChangelist":
+        await this.doNewChangelist(msg.paths ?? []);
+        return;
+      case "renameChangelist":
+        await this.doRenameChangelist(msg.list ?? "");
+        return;
+      case "deleteChangelist":
+        await this.doDeleteChangelist(msg.list ?? "");
+        return;
       case "setStagingModel": {
         // Persisted as a real setting, so the choice survives a reload and stays
         // editable from Settings — the toggle is a shortcut to it, not a
@@ -998,6 +1078,227 @@ export class CommitViewProvider
         }
         await this.pushState();
         return;
+    }
+  }
+
+  // ── Changelists (#122) ─────────────────────────────────────────────────────
+  //
+  // Named groups a working-tree file can be parked in, so the "everything"
+  // actions leave it alone. GitStudio's own bookkeeping, kept in the git-dir
+  // (git-service/Changelists): nothing here touches the index or a file.
+
+  /** The active repository's changelists; none when they cannot be read. */
+  private async changelistsOf(entry: RepoEntry): Promise<ChangelistState> {
+    try {
+      return (await entry.ctx.changelists?.read()) ?? emptyChangelists();
+    } catch {
+      return emptyChangelists();
+    }
+  }
+
+  /**
+   * Change the active repository's changelists, then repaint. Resolves with
+   * what was kept, or undefined when it could not be written (said).
+   */
+  private async changeChangelists(
+    entry: RepoEntry,
+    change: (state: ChangelistState) => ChangelistState,
+  ): Promise<ChangelistState | undefined> {
+    try {
+      const kept = await entry.ctx.changelists.update(change);
+      await this.pushState();
+      return kept;
+    } catch (err) {
+      void vscode.window.showErrorMessage(
+        l10n.t("GitStudio: couldn't save the changelists — {0}", err instanceof Error ? err.message : String(err)),
+      );
+      await this.pushState();
+      return undefined;
+    }
+  }
+
+  /**
+   * Ask for a changelist name until it is one that can be used, or the user
+   * backs out. `current` is the list being renamed.
+   */
+  private async askChangelistName(
+    state: ChangelistState,
+    spec: { title: string; confirmLabel: string; value?: string; current?: string },
+  ): Promise<string | undefined> {
+    let value = spec.value ?? "";
+    let hint: string | undefined = l10n.t("Files in a changelist are left out of Stage All and Commit all until you stage them yourself.");
+    for (;;) {
+      const name = await promptInput({
+        title: spec.title,
+        hint,
+        placeholder: l10n.t("Changelist name"),
+        value,
+        confirmLabel: spec.confirmLabel,
+        validate: "nonEmpty",
+      });
+      if (name === undefined) {
+        return undefined;
+      }
+      const problem = changelistNameProblem(state, name, spec.current);
+      if (!problem) {
+        return name;
+      }
+      value = name;
+      hint = problem === "taken"
+        ? l10n.t("There is already a group called “{0}”. Choose another name.", name.trim())
+        : problem === "tooLong"
+          ? l10n.t("That name is too long. Keep it under 80 characters.")
+          : l10n.t("Enter a name for the changelist.");
+    }
+  }
+
+  /**
+   * Move files to a changelist. With `list` given ("" = the default one) it
+   * moves straight there — a drop names its target; without it the user
+   * picks one, or makes a new one.
+   */
+  private async doMoveToChangelist(paths: string[], list: string | undefined): Promise<void> {
+    const entry = this.repos.getActive();
+    const wanted = [...new Set(paths.filter((p) => p))];
+    if (!entry || wanted.length === 0) {
+      return;
+    }
+    // A conflicted file is never parked: it is not a staging question.
+    const conflicted = new Set((await this.resolveState(entry)).merge.map((e) => e.path));
+    const movable = wanted.filter((p) => !conflicted.has(p));
+    if (movable.length === 0) {
+      return;
+    }
+    const state = await this.changelistsOf(entry);
+    let target = list;
+    if (target === undefined) {
+      const from = new Set(movable.map((p) => state.files[p] ?? ""));
+      const only = from.size === 1 ? [...from][0] : undefined;
+      const choices = [
+        ...state.lists
+          .filter((l) => l.id !== only)
+          .map((l) => ({ id: l.id, label: l.name, icon: "list-unordered" })),
+        ...(only === "" ? [] : [{ id: "", label: l10n.t("Changes"), icon: "inbox", description: l10n.t("The default changelist") }]),
+        { id: "+new", label: l10n.t("New Changelist…"), icon: "new-folder" },
+      ];
+      const n = movable.length;
+      target = await promptPick({
+        title: n === 1 ? l10n.t("Move {0} to Changelist", movable[0]) : l10n.t("Move {0} Files to Changelist", n),
+        choices,
+      });
+      if (target === undefined) {
+        return;
+      }
+      if (target === "+new") {
+        await this.doNewChangelist(movable);
+        return;
+      }
+    }
+    await this.changeChangelists(entry, (s) => moveToChangelist(s, movable, target || undefined));
+  }
+
+  /** Make a changelist — and put `paths` in it, when there are any. */
+  private async doNewChangelist(paths: string[]): Promise<void> {
+    const entry = this.repos.getActive();
+    if (!entry) {
+      return;
+    }
+    const state = await this.changelistsOf(entry);
+    const n = paths.length;
+    const name = await this.askChangelistName(state, {
+      title: n === 0
+        ? l10n.t("New Changelist")
+        : n === 1
+          ? l10n.t("New Changelist for {0}", paths[0])
+          : l10n.t("New Changelist for {0} Files", n),
+      confirmLabel: l10n.t("Create"),
+    });
+    if (name === undefined) {
+      return;
+    }
+    await this.changeChangelists(entry, (s) => {
+      // Checked again against what is on disk now: another window may have
+      // made one with this name meanwhile.
+      if (changelistNameProblem(s, name)) {
+        return s;
+      }
+      const made = addChangelist(s, name);
+      return moveToChangelist(made.state, paths, made.id);
+    });
+  }
+
+  private async doRenameChangelist(id: string): Promise<void> {
+    const entry = this.repos.getActive();
+    if (!entry) {
+      return;
+    }
+    const state = await this.changelistsOf(entry);
+    const list = state.lists.find((l) => l.id === id);
+    if (!list) {
+      return;
+    }
+    const name = await this.askChangelistName(state, {
+      title: l10n.t("Rename Changelist “{0}”", list.name),
+      confirmLabel: l10n.t("Rename"),
+      value: list.name,
+      current: id,
+    });
+    if (name === undefined) {
+      return;
+    }
+    await this.changeChangelists(entry, (s) =>
+      changelistNameProblem(s, name, id) ? s : renameChangelist(s, id, name),
+    );
+  }
+
+  /** Delete a changelist. Its files go back to Changes; no file is touched, so nothing is asked. */
+  private async doDeleteChangelist(id: string): Promise<void> {
+    const entry = this.repos.getActive();
+    if (!entry) {
+      return;
+    }
+    const state = await this.changelistsOf(entry);
+    const list = state.lists.find((l) => l.id === id);
+    if (!list) {
+      return;
+    }
+    const kept = await this.changeChangelists(entry, (s) => deleteChangelist(s, id).state);
+    if (kept) {
+      void vscode.window.setStatusBarMessage(
+        l10n.t("$(check) Deleted changelist “{0}” — its files are back in Changes", list.name),
+        4000,
+      );
+    }
+  }
+
+  /**
+   * Forget the parked files that are clean now — committed, discarded, or
+   * reverted outside GitStudio. Asked of git itself (not vscode.git's cached
+   * lists, which can read empty while it re-scans: pruning on that would
+   * empty every changelist), and only right after GitStudio's own commit and
+   * discard, which are the moments a parked file is expected to go clean.
+   */
+  private async pruneChangelists(entry: RepoEntry): Promise<void> {
+    const state = await this.changelistsOf(entry);
+    const parked = Object.keys(state.files);
+    if (parked.length === 0) {
+      return;
+    }
+    let changed: Set<string>;
+    try {
+      const st = await entry.ctx.status.read();
+      changed = new Set([...st.merge, ...st.staged, ...st.unstaged].map((e) => e.path));
+    } catch {
+      return; // git could not say: keep everything
+    }
+    const clean = parked.filter((p) => !changed.has(p));
+    if (clean.length === 0) {
+      return;
+    }
+    try {
+      await entry.ctx.changelists.update((s) => forgetPaths(s, clean));
+    } catch {
+      // A stale entry is harmless: it shows again only if the file changes.
     }
   }
 
@@ -1259,6 +1560,8 @@ export class CommitViewProvider
       async (e) => {
         const checkedOut = tracked.length > 0 ? await e.ctx.staging.discardFiles(tracked) : undefined;
         const cleaned = untracked.length > 0 ? await e.ctx.staging.cleanFiles(untracked) : undefined;
+        // A parked file discarded clean leaves its changelist.
+        await this.pruneChangelists(e);
         return [checkedOut, cleaned].find(isRefusal);
       },
       { verb: "discard", paths: files.map((f) => f.path) },
@@ -1357,6 +1660,7 @@ export class CommitViewProvider
           new ChangeFileNode(isMerge ? "merge" : kind, active.root, change),
           // vscode.git knows this change, so its own URIs can serve the diff.
           (uri, ref) => this.repos.gitUri(uri, ref),
+          (d) => this.diffOpening(active.root, isMerge ? "merge" : kind, path, d),
         );
         return;
       }
@@ -1374,7 +1678,38 @@ export class CommitViewProvider
         uri: at(path),
         ...(renamedFrom ? { originalUri: at(renamedFrom) } : {}),
       } as unknown as Change),
+      undefined,
+      (d) => this.diffOpening(active.root, kind, path, d),
     );
+  }
+
+  /**
+   * A row's diff is about to open: its row is the lit one from now (#165),
+   * and the tab that shows it keeps it so — known by the sides it is opened
+   * with, or by its title once routed to the comparison.
+   */
+  private diffOpening(root: string, kind: GroupKind, path: string, d: ChangeDiffOpened): void {
+    this.openDiffs.open({
+      root,
+      sha: kind,
+      path,
+      original: d.original.toString(),
+      modified: d.modified.toString(),
+      title: d.title,
+    });
+    this.postActiveFile();
+  }
+
+  /** The row whose diff is open, in the repository on screen. */
+  private activeFileNow(): ActiveFilePayload | undefined {
+    const a = this.openDiffs.active(this.repos.getActive()?.root);
+    return a && { kind: a.sha as GroupKind, path: a.path };
+  }
+
+  /** Tell the page which row's diff is open (#165), or that none is. */
+  private postActiveFile(): void {
+    const a = this.activeFileNow();
+    void this.view?.webview.postMessage(a ? { type: "activeFile", kind: a.kind, path: a.path } : { type: "activeFile" });
   }
 
   /** Is `path` one of the repository's unmerged files (vscode.git's merge group, or our last read)? */
@@ -1461,8 +1796,20 @@ export class CommitViewProvider
       );
       return "cancelled";
     }
-    const candidates = unstaged;
+    // A file parked in a changelist is never part of "everything" (#122):
+    // it is committed only once the user stages it.
+    const lists = await this.changelistsOf(entry);
+    const candidates = unstaged.filter((e) => !isParked(lists, e.path));
+    const parked = unstaged.length - candidates.length;
     if (candidates.length === 0) {
+      if (parked > 0) {
+        void vscode.window.showInformationMessage(
+          parked === 1
+            ? l10n.t("GitStudio: nothing to commit. The only changed file is in a changelist — stage it first to commit it.")
+            : l10n.t("GitStudio: nothing to commit. The only changed files are in changelists — stage the ones to commit first."),
+        );
+        return "cancelled";
+      }
       return "ok"; // nothing anywhere; the commit will explain itself
     }
     const n = candidates.length;
@@ -1472,7 +1819,12 @@ export class CommitViewProvider
         : l10n.t("Commit all {0} changed files?", n),
       message:
         l10n.t("Nothing is staged, so everything currently changed will be included — new files too. ") +
-        l10n.t("Stage individually first if you only want some of it."),
+        l10n.t("Stage individually first if you only want some of it.") +
+        (parked === 0
+          ? ""
+          : parked === 1
+            ? " " + l10n.t("1 file in a changelist is left out.")
+            : " " + l10n.t("{0} files in changelists are left out.", parked)),
       confirmLabel: l10n.t("Commit all {0}", n),
     });
     if (!ok) {
@@ -1594,7 +1946,10 @@ export class CommitViewProvider
       return;
     }
     const { merge, unstaged } = await this.resolveState(active);
-    await this.stageHoldingConflicts([...merge, ...unstaged].map((e) => e.path));
+    const lists = await this.changelistsOf(active);
+    await this.stageHoldingConflicts(
+      [...merge, ...unstaged.filter((e) => !isParked(lists, e.path))].map((e) => e.path),
+    );
   }
 
   /**
@@ -1608,7 +1963,12 @@ export class CommitViewProvider
       return;
     }
     const { merge, unstaged } = await this.resolveState(active);
-    await this.stageHoldingConflicts((group === "merge" ? merge : unstaged).map((e) => e.path));
+    // Unstaged's Stage All is the default changelist's: a parked file stays
+    // where it is (#122).
+    const lists = await this.changelistsOf(active);
+    await this.stageHoldingConflicts(
+      (group === "merge" ? merge : unstaged.filter((e) => !isParked(lists, e.path))).map((e) => e.path),
+    );
   }
 
   private async doBulkUnstage(): Promise<void> {
@@ -1626,7 +1986,10 @@ export class CommitViewProvider
     if (!active) {
       return;
     }
-    const { unstaged } = await this.resolveState(active);
+    // Unstaged's Discard All is the default changelist's: a parked file —
+    // a local config, say — is never thrown away with the rest (#122).
+    const lists = await this.changelistsOf(active);
+    const unstaged = (await this.resolveState(active)).unstaged.filter((e) => !isParked(lists, e.path));
     const rels = unstaged.map((e) => e.path);
     if (rels.length === 0) {
       return;
@@ -1792,6 +2155,8 @@ export class CommitViewProvider
 
       void vscode.window.setStatusBarMessage(l10n.t("$(check) Committed"), 3000);
       markWalkthrough("committed");
+      // A parked file committed whole is clean now: it leaves its changelist.
+      await this.pruneChangelists(entry);
 
       // Clear the box and refresh the views. The commit spinner clears on
       // commitDone; for a Commit & Push the modal then opens for the push step.
@@ -2458,7 +2823,7 @@ export class CommitViewProvider
     const parent = msg.parent && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(msg.parent) ? msg.parent : COMMIT_EMPTY_TREE;
     const sides = commitChangeSides({ sha, parent, path: msg.path, oldPath: msg.oldPath, status: msg.status });
     const name = msg.path.split("/").pop() ?? msg.path;
-    await openSidesDiff(entry.root, msg.path, sides, `${name} (${sha.slice(0, 7)})`);
+    await openSidesDiff(entry.root, msg.path, sides, `${name} (${sha.slice(0, 7)})`, "push");
   }
 
   /** The base ref of the last push preview (left side of committed file diffs). */
@@ -2485,11 +2850,12 @@ export class CommitViewProvider
     const left = toRevisionUri(entry.root, base, oldPath || path);
     const right = toRevisionUri(entry.root, "HEAD", path);
     const name = path.split("/").pop() ?? path;
-    await openWithoutRouting(
+    await openDiff(
       left,
       right,
       l10n.t("{0}  (before {1} ↔ after HEAD)", name, pushRefLabel(base)),
       { preview: true } satisfies vscode.TextDocumentShowOptions,
+      "push",
     );
   }
 
@@ -2847,10 +3213,13 @@ export class CommitViewProvider
     let ahead: number | undefined;
     let behind: number | undefined;
     let detached: boolean | undefined;
+    let lists = emptyChangelists();
     if (active) {
       try {
-        ({ merge, staged, unstaged, branch, detached, upstream, ahead, behind } =
-          await this.resolveState(active));
+        // The changelists come with the first post: a parked file shown in
+        // Unstaged for a moment, then jumping to its changelist, is a flicker.
+        [{ merge, staged, unstaged, branch, detached, upstream, ahead, behind }, lists] =
+          await Promise.all([this.resolveState(active), this.changelistsOf(active)]);
         hasRepo = true;
       } catch {
         hasRepo = false;
@@ -2936,6 +3305,10 @@ export class CommitViewProvider
       layout,
       busy: this.busy,
       stashes: firstStashes,
+      changelists: lists.lists.map((l) => ({ id: l.id, name: l.name })),
+      parked: parkedAmong(lists, [...staged, ...unstaged].map((e) => e.path)),
+      // The repository on screen's own: another's open diff lights nothing here.
+      activeFile: this.activeFileNow(),
     };
     void this.view.webview.postMessage(base);
     this.updateBadge(staged, unstaged, behind);
@@ -2987,6 +3360,8 @@ export class CommitViewProvider
       operation,
       detachedReason: base.detached ? detachedPushReason(operation) : undefined,
       stashes: stashRows,
+      // As it is now: a tab may have moved while the rest was read.
+      activeFile: this.activeFileNow(),
     });
   }
 
@@ -3788,6 +4163,19 @@ export class CommitViewProvider
     .rp-choice-label { overflow: hidden; text-overflow: ellipsis; }
     .rp-choice-desc { font-size: 11px; color: var(--gs-fg-muted); line-height: 1.4; white-space: normal; }
     .rp-choice-detail { margin-left: auto; padding-left: 10px; font-size: 10px; color: var(--gs-fg-subtle); flex: 0 0 auto; }
+    /* A row's own buttons ("Show in Commit Graph"): quiet until the row is
+       hovered or the keyboard's, always reachable with Tab. */
+    .rp-row .rp-choice-btn {
+      flex: 0 0 auto; margin: -2px -4px -2px 4px; padding: 2px 3px;
+      border: none; border-radius: var(--gs-radius-sm); background: transparent;
+      color: var(--gs-fg-muted); cursor: pointer; font-size: 14px; line-height: 1;
+      opacity: 0.55;
+    }
+    .rp-row .rp-choice-detail + .rp-choice-btn { margin-left: 6px; }
+    .rp-row .rp-choice-text + .rp-choice-btn { margin-left: auto; }
+    .rp-row:hover .rp-choice-btn, .rp-row.sel .rp-choice-btn, .rp-choice-btn:focus-visible { opacity: 1; color: var(--gs-fg); }
+    .rp-choice-btn:hover { background: color-mix(in srgb, var(--gs-fg) 12%, transparent); }
+    .rp-choice-btn:focus-visible { outline: 1px solid var(--gs-accent); outline-offset: -1px; }
     .rp-choice.danger .rp-choice-label, .rp-choice.danger .codicon { color: var(--gs-danger, #f14c4c); }
     .rp-check { flex: 0 0 auto; margin: 1px 0 0; accent-color: var(--gs-accent); }
     /* A question's checkboxes ("Also delete the branch"), between the choices
@@ -3905,6 +4293,10 @@ export class CommitViewProvider
        Generate), so at most two buttons ever appear. */
     .sparkle.review { right: 35px; }
     .sparkle.connect { color: var(--gs-accent-text); }
+    /* The text keeps clear of every button showing (#147). The textarea's own
+       right padding fits ONE button; with Review beside Generate a long subject
+       ran under Review. 35px + 24px + the 5px the single slot leaves. */
+    .message-wrap:has(.sparkle.review.visible) textarea { padding-right: 64px; }
     .sparkle svg { width: 15px; height: 15px; display: block; }
     .sparkle .spinner { display: none; }
     .sparkle.loading .glyph { display: none; }
@@ -4206,21 +4598,31 @@ export class CommitViewProvider
       --sel-fill: color-mix(in srgb, var(--gs-accent) 15%, transparent);
       --sel-fill-hover: color-mix(in srgb, var(--gs-accent) 18%, transparent);
     }
-    .row.is-file.is-selected { background: var(--sel-fill); }
-    .row.is-file.is-selected:hover { background: var(--sel-fill-hover); }
+    /* The file whose diff is open in the editor (#165) is lit the same way
+       (.is-open-diff): the list's one selected look, never a bar. */
+    .row.is-file.is-selected,
+    .row.is-file.is-open-diff { background: var(--sel-fill); }
+    .row.is-file.is-selected:hover,
+    .row.is-file.is-open-diff:hover { background: var(--sel-fill-hover); }
     /* Its words read on the tint (AA), at rest and under the pointer: the
        name and the folder lean a little further from the ground (Light+'s
        folder read 3.7:1), and the status letter keeps its hue, lifted toward
        white in dark and black in light (Light+'s blue M read 2.75:1). */
     .row.is-file.is-selected .name,
-    .row.is-file.is-selected .dir { color: color-mix(in srgb, var(--gs-fg) 72%, var(--gs-sel-lift)); }
-    .row.is-file.is-selected.is-deleted .name { opacity: 1; }
-    .row.is-file.is-selected .status { color: color-mix(in srgb, var(--gs-row-accent, var(--gs-fg-muted)) 62%, var(--gs-sel-lift)); }
-    body.vscode-high-contrast .row.is-file.is-selected {
+    .row.is-file.is-selected .dir,
+    .row.is-file.is-open-diff .name,
+    .row.is-file.is-open-diff .dir { color: color-mix(in srgb, var(--gs-fg) 72%, var(--gs-sel-lift)); }
+    .row.is-file.is-selected.is-deleted .name,
+    .row.is-file.is-open-diff.is-deleted .name { opacity: 1; }
+    .row.is-file.is-selected .status,
+    .row.is-file.is-open-diff .status { color: color-mix(in srgb, var(--gs-row-accent, var(--gs-fg-muted)) 62%, var(--gs-sel-lift)); }
+    body.vscode-high-contrast .row.is-file.is-selected,
+    body.vscode-high-contrast .row.is-file.is-open-diff {
       outline: 1px dashed var(--vscode-contrastActiveBorder, var(--gs-accent));
       outline-offset: -1px;
     }
-    body.vscode-high-contrast .row.is-file.is-selected:focus-visible { outline-style: solid; }
+    body.vscode-high-contrast .row.is-file.is-selected:focus-visible,
+    body.vscode-high-contrast .row.is-file.is-open-diff:focus-visible { outline-style: solid; }
 
     .selbar {
       display: flex; align-items: center; gap: 8px;
@@ -4283,7 +4685,7 @@ export class CommitViewProvider
     /* The group is the lit place; its header only speaks — one ring, and its
        tint made solid, held in sight at the top while the group is: let go
        over a stash far down a long list, the words are still there. */
-    .group--stashes.is-drop-over > .group-header.is-drop-over {
+    .group.is-drop-over > .group-header.is-drop-over {
       position: sticky; top: 0; z-index: 3;
       background: var(--drop-over-solid); outline: none;
     }
@@ -4328,6 +4730,9 @@ export class CommitViewProvider
        shownItem in the script). Hide a treeitem another way, and teach
        shownItem the same rule. */
     .group.empty { display: none; }
+    /* A changelist (or Unstaged) with nothing in it is still somewhere a
+       dragged file can go (#122): drawn while the drag is on. */
+    .group.empty.is-drop-ready, .group.empty.is-drop-over { display: block; }
     /* Checkbox model (gitstudio.changes.stagingModel = "checkboxes"). The tick
        is the only staging affordance in this mode, so it gets a real hit area
        rather than the browser default. */
@@ -4488,6 +4893,8 @@ export class CommitViewProvider
       text-overflow: ellipsis;
     }
     .group--staged .glabel { color: var(--gs-fg); }
+    /* A changelist's name is the user's own: shown as typed, not shouted. */
+    .group--changelist .glabel { text-transform: none; letter-spacing: normal; }
     .group-header .gcount {
       font-family: var(--gs-font-mono);
       font-variant-numeric: tabular-nums;
@@ -5661,6 +6068,63 @@ export class CommitViewProvider
       paintSelection();
     }
 
+    // ---- The file whose diff is open (#165) --------------------------------
+    // Its row is lit (.is-open-diff, the selection's own fill) while that
+    // diff is open in the editor. A click lights it at once; the host, which
+    // alone sees the editor's tabs, says from then on which row's diff is
+    // open (activeFile): switched to, it moves; closed, it goes out. In the
+    // split model a file both staged and unstaged has a row in each, and the
+    // one whose diff is open is lit; in the checkbox model a file has one
+    // row, lit whichever of its diffs is open.
+    let openDiffFile = null;
+    /** Take the host's word (or a click's) on the open file; says whether it moved. */
+    function takeOpenDiff(o) {
+      const next = o && typeof o.path === "string" && o.path
+        ? { kind: String(o.kind || ""), path: o.path }
+        : null;
+      const was = openDiffFile;
+      openDiffFile = next;
+      if (!was || !next) return was !== next;
+      return was.kind !== next.kind || was.path !== next.path;
+    }
+    function isOpenDiffRow(r) {
+      const o = openDiffFile;
+      if (!o || r.dataset.path !== o.path) return false;
+      return stagingModel === "checkboxes" || r.dataset.kind === o.kind;
+    }
+    /** One file row's open-diff light, and what a screen reader hears of it. */
+    function paintRowOpen(r) {
+      const on = isOpenDiffRow(r);
+      if (r.classList.contains("is-open-diff") !== on) r.classList.toggle("is-open-diff", on);
+      if (on && r.getAttribute("aria-current") !== "true") r.setAttribute("aria-current", "true");
+      else if (!on && r.hasAttribute("aria-current")) r.removeAttribute("aria-current");
+    }
+    /**
+     * Light the open file's row, and put it out on every other. When it
+     * moved, the keyboard's one tab stop goes with it, unless the keyboard
+     * is in the list already: Tab comes back to the file on screen.
+     */
+    function paintOpenDiff(moved) {
+      const rows = groupsEl.querySelectorAll(".row.is-file");
+      let lit = null;
+      for (let i = 0; i < rows.length; i++) {
+        paintRowOpen(rows[i]);
+        if (!lit && rows[i].classList.contains("is-open-diff")) lit = rows[i];
+      }
+      if (!moved || !lit || !lit.dataset.tkey) return;
+      const focused = document.activeElement;
+      if (focused && (groupsEl.contains(focused) || stashesEl.contains(focused))) return;
+      activeTKey = lit.dataset.tkey;
+      applyRoving();
+      // Brought to the row when the light moved from the editor (another diff
+      // tab came to the front): in a long list it can be far off-screen, and
+      // finding it again is what the light is for (#165).
+      // Not while the user is typing (the commit message): scrolling the
+      // composer away under the caret is worse than a light off-screen.
+      const typing = focused && (focused.tagName === "TEXTAREA" || focused.tagName === "INPUT" || focused.isContentEditable);
+      if (!typing && typeof lit.scrollIntoView === "function") lit.scrollIntoView({ block: "nearest" });
+    }
+
     /** The selected rows as {path, kind}, in the order they appear on screen. */
     function selectionEntries() {
       const out = [];
@@ -5764,6 +6228,20 @@ export class CommitViewProvider
             clearSelection();
           } });
       }
+      // Park them in a changelist (#122): the unstaged rows (in the checkbox
+      // model, every file that is not conflicted).
+      const movable = [];
+      for (const en of entries) {
+        const ok = en.kind === "unstaged" || (stagingModel === "checkboxes" && en.kind !== "merge");
+        if (ok && movable.indexOf(en.path) === -1) movable.push(en.path);
+      }
+      if (movable.length > 0) {
+        items.push({ icon: "list-unordered", label: l10nT("Move {0} to Changelist…", countFilesCap(movable.length)),
+          fn: () => {
+            vscode.postMessage({ type: "moveToChangelist", paths: movable });
+            clearSelection();
+          } });
+      }
       const discardable = entries.filter((en) => en.kind === "unstaged");
       if (discardable.length > 0) {
         items.push({ sep: true });
@@ -5851,15 +6329,43 @@ export class CommitViewProvider
       return paths.filter((p) => !conflicted.has(p));
     }
 
-    /** The places the drag in hand can go, by name. */
+    /**
+     * The places the drag in hand can go, by name. Working-tree files also go
+     * to a changelist ("cl:<id>") or back to the default one ("cl:") (#122) —
+     * every one but the one they are all in already.
+     */
     function dropKeys() {
       if (!drag) return [];
-      if (drag.kind === "tree") return drag.paths.length ? ["stashes"] : [];
+      if (drag.kind === "tree") {
+        if (!drag.paths.length) return [];
+        const from = new Set(drag.paths.map((p) => parked[p] || ""));
+        const lists = [""].concat(changelists.map((c) => c.id))
+          .filter((id) => !(from.size === 1 && from.has(id)))
+          .map((id) => "cl:" + id);
+        return ["stashes"].concat(lists);
+      }
       return ["tree", "empty"];
+    }
+    /** The changelist a "cl:" place is, by name ("Changes" for the default one). */
+    function listName(key) {
+      const id = key.slice(3);
+      const cl = id ? changelists.find((c) => c.id === id) : null;
+      return cl ? cl.name : l10nT("Changes");
     }
     /** Where a place shows its words. */
     function dropEl(key) {
       if (key === "stashes") return stashesEl.hidden ? null : stashesEl.querySelector(".group--stashes > .group-header");
+      if (key.indexOf("cl:") === 0) {
+        const id = key.slice(3);
+        if (!id) {
+          return groupsEl.querySelector(stagingModel === "checkboxes"
+            ? ":scope > .group--all > .group-header"
+            : ":scope > .group--unstaged > .group-header");
+        }
+        const g = Array.prototype.find.call(groupsEl.querySelectorAll(":scope > .group--changelist"),
+          (n) => n.dataset.list === id);
+        return g ? g.firstChild : null;
+      }
       if (key === "empty") return emptyEl.classList.contains("visible") ? emptyEl : null;
       // The working tree: every group it shows, as one place.
       return groupsEl.querySelector(":scope > .group:not(.empty)") ? groupsEl : null;
@@ -5867,7 +6373,7 @@ export class CommitViewProvider
     /** A place, whole: what takes the drop and is lit — the Stashes group with its rows. */
     function dropArea(key) {
       const t = dropEl(key);
-      return t && key === "stashes" ? t.parentElement : t;
+      return t && (key === "stashes" || key.indexOf("cl:") === 0) ? t.parentElement : t;
     }
     /** The place a node is in, when the drag in hand can go there. */
     function dropKeyAt(node) {
@@ -5881,6 +6387,9 @@ export class CommitViewProvider
     /** What a drop does, in words: [the verb, how Alt/Option picks the other]. */
     function dropWords() {
       if (drag.kind === "tree") {
+        if (dropKey && dropKey.indexOf("cl:") === 0) {
+          return [l10nT("Drop to move {0} to “{1}”", countWords(drag.paths.length), listName(dropKey)), ""];
+        }
         return [l10nT("Drop to stash {0}", countWords(drag.paths.length)), ""];
       }
       if (drag.kind === "stash") {
@@ -6000,9 +6509,21 @@ export class CommitViewProvider
       if (wasTree && shownStashes().length === 0) renderStashes();
     }
     /** The drag landed on key: do what the menus do. */
-    function dropOn(d, alt) {
+    function dropOn(d, alt, key) {
       if (d.kind === "tree") {
         if (!d.paths.length) return;
+        if (key && key.indexOf("cl:") === 0) {
+          // Moved at once; the host writes it and its next state agrees.
+          const id = key.slice(3);
+          for (const p of d.paths) {
+            if (id) parked[p] = id;
+            else delete parked[p];
+          }
+          vscode.postMessage({ type: "moveToChangelist", paths: d.paths, list: id });
+          if (d.selection) clearSelection();
+          render();
+          return;
+        }
         vscode.postMessage({ type: "stashPaths", paths: d.paths });
         if (d.selection) clearSelection();
         return;
@@ -6054,7 +6575,7 @@ export class CommitViewProvider
       const d = drag;
       const key = dropKeyAt(ev.target);
       endDrag();
-      if (key) dropOn(d, ev.altKey);
+      if (key) dropOn(d, ev.altKey, key);
     });
     // Its source's end: dropped (above), cancelled with Escape, or let go
     // outside the view.
@@ -6131,6 +6652,15 @@ export class CommitViewProvider
     // up — the row never snaps back mid-flight, even across rapid clicks.
     let authState = { merge: [], staged: [], unstaged: [] };
     let lastState = { merge: [], staged: [], unstaged: [] };
+    // Changelists (#122): the host's named lists ({ id, name }, in the order
+    // they were made) and which changed file is parked in which. A parked
+    // file leaves Unstaged (the checkbox model's Changes list) for its
+    // changelist's group, and is out of every "everything" action — Stage
+    // All, Check all, Commit all, Discard All — until it is staged by hand.
+    let changelists = [];
+    let parked = Object.create(null);
+    /** The files of list that are in no changelist: the default one's. */
+    function outsideLists(list) { return list.filter((e) => !parked[e.path]); }
     let branchData = { local: [], remote: [], recent: [], tags: [] };
     // True until the host has listed this repository's branches: a state push
     // carries none on its first post for a repository (see pushState).
@@ -6225,7 +6755,11 @@ export class CommitViewProvider
     // Stage/unstage every file currently shown in a group, optimistically.
     // Sets all pending ops first, then repaints once (not per file).
     function queueGroup(kind, action) {
-      const list = (lastState[kind] || []).slice();
+      // Unstaged's Stage All is the default changelist's: a parked file
+      // stays put, as the host leaves it (#122).
+      const list = kind === "unstaged" && action === "stage"
+        ? outsideLists(lastState.unstaged || [])
+        : (lastState[kind] || []).slice();
       if (!list.length) return;
       const at = Date.now();
       for (const e of list) pending.set(e.path, { action, at });
@@ -6337,8 +6871,10 @@ export class CommitViewProvider
       // Conflicted files are not part of "all": the host never sweeps them in
       // (staging one marks it resolved, markers and all), so counting them
       // offered "Commit all 1" for a commit that could not include it.
+      // Nor are parked files (#122): "Commit all" leaves them out, so the
+      // count it offers is the one the host will stage.
       const totalChanges =
-        (lastState ? lastState.staged.length + lastState.unstaged.length : 0);
+        (lastState ? lastState.staged.length + outsideLists(lastState.unstaged).length : 0);
       const canCommit = hasStaged || totalChanges > 0;
       // Commit button label + state.
       if (!committing) {
@@ -7432,7 +7968,7 @@ export class CommitViewProvider
      * left out, and a separator only between groups that have items:
      *   switch and start from it · against HEAD · publish · its name · danger
      *   Checkout, Pull…, New Branch from…, New Worktree from…
-     *   Compare with…, Merge… into…, Rebase… onto…
+     *   Compare with…, Merge… into…, Merge… into (any branch)…, Rebase… onto…
      *   Push…, Tracked Branch…
      *   Rename…, Copy Name, Add to Favorites
      *   Reset to '<upstream>'…, Delete
@@ -7513,11 +8049,17 @@ export class CommitViewProvider
       if (!current) {
         add(1, "compare", (l) => subItem(l, "git-compare", l10nT("Compare with {0}", cur), () => subAct("gitstudio.branch.compare", name, refType)));
         add(1, "merge", (l) => subItem(l, "git-merge", l10nT("Merge '{0}' into {1}", name, cur), () => subAct("gitstudio.branch.merge", name, refType)));
+      }
+      // Into ANY local branch (#173), beside the merge into HEAD — and on
+      // the current branch too, as what is merged: "Merge 'main' into…" a
+      // feature branch, or into an environment's branch, without switching
+      // to it first.
+      add(1, "mergeInto", (l) => subItem(l, "git-merge", l10nT("Merge '{0}' into…", name), () => subAct("gitstudio.branch.mergeInto", name, refType), false,
+        l10nT("Choose a local branch to merge '{0}' into — fast-forwarded where it can be, without a checkout", name)));
+      if (!current && kind !== "tag") {
         // Not the pull-request glyph: a rebase opens no pull request. The
         // replayed, reordered list is GitStudio's glyph for a rebase.
-        if (kind !== "tag") {
-          add(1, "rebase", (l) => subItem(l, "list-ordered", l10nT("Rebase {0} onto '{1}'", cur, name), () => subAct("gitstudio.branch.rebase", name, refType)));
-        }
+        add(1, "rebase", (l) => subItem(l, "list-ordered", l10nT("Rebase {0} onto '{1}'", cur, name), () => subAct("gitstudio.branch.rebase", name, refType)));
       }
 
       // Publish it.
@@ -8261,7 +8803,7 @@ export class CommitViewProvider
      * A host dialog MUST be answered or the awaiting command hangs, so the reply
      * is posted here — the single place every close path funnels through.
      */
-    function closeDialog(answer) {
+    function closeDialog(answer, button) {
       // Read before the teardown takes the boxes with it.
       var options = answer !== undefined && dlgOptionBoxes.length ? checkedDialogOptions() : undefined;
       dlgOptionBoxes = [];
@@ -8271,6 +8813,7 @@ export class CommitViewProvider
       if (hostId) {
         var reply = { type: "dialogResult", dialogId: hostId, dialogValue: answer };
         if (options) reply.dialogOptions = options;
+        if (answer !== undefined && button) reply.dialogButton = button;
         vscode.postMessage(reply);
       }
     }
@@ -8673,6 +9216,26 @@ export class CommitViewProvider
         var det = el("span", "rp-choice-detail");
         det.textContent = c.detail;
         row.appendChild(det);
+      }
+      // A row's own buttons (a single pick's only): each answers with the
+      // row AND itself. Its keys stay its own — Enter on a focused button
+      // presses the button, never picks the row the keyboard is on.
+      if (!multi && c.buttons && c.buttons.length) {
+        c.buttons.forEach(function (b) {
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "rp-choice-btn codicon codicon-" + b.icon;
+          btn.title = b.title;
+          btn.setAttribute("aria-label", b.title);
+          btn.addEventListener("click", function (e) {
+            e.stopPropagation();
+            closeDialog(c.id, b.id);
+          });
+          btn.addEventListener("keydown", function (e) {
+            if (e.key === "Enter" || e.key === " ") e.stopPropagation();
+          });
+          row.appendChild(btn);
+        });
       }
       return row;
     }
@@ -9304,6 +9867,8 @@ export class CommitViewProvider
         s += "|" + k + ":";
         for (const e of list) s += e.path + e.status + ",";
       }
+      // Which file is in which changelist, and what each is called.
+      s += "|lists:" + JSON.stringify(changelists) + "|parked:" + JSON.stringify(parked);
       return s;
     }
     // The firehose pushes state on EVERY git poke (fetches, unrelated ref
@@ -9432,7 +9997,8 @@ export class CommitViewProvider
       // conflict resolved for it — the Merge Changes header's Stage All does,
       // past the marker check. Lit over conflicted files alone, a click
       // staged nothing and said nothing.
-      stageAllTopBtn.disabled = data.unstaged.length === 0;
+      // Nor does a parked file count (#122): Stage All leaves it where it is.
+      stageAllTopBtn.disabled = outsideLists(data.unstaged).length === 0;
       stashChangesBtn.disabled = total === 0;
       // "Changed Files" counts files: a partly staged file is one file, in
       // both groups. It said 4 over a checkbox list of 3.
@@ -9447,12 +10013,19 @@ export class CommitViewProvider
 
       const groups = [];
       if (stagingModel === "checkboxes") {
-        groups.push(renderChecklist(data));
+        groups.push.apply(groups, renderChecklist(data, total));
       } else {
         for (const def of GROUP_DEFS) {
-          const list = data[def.kind];
+          const list = def.kind === "unstaged" ? outsideLists(data.unstaged) : data[def.kind];
           if (def.kind === "merge" && list.length === 0) continue;
           groups.push(renderGroup(def, list));
+        }
+        // Each changelist after Unstaged: the unstaged side of its files.
+        // Their staged side stays in Staged, which is always exactly what
+        // the commit will hold.
+        for (const cl of changelists) {
+          const files = data.unstaged.filter((e) => parked[e.path] === cl.id);
+          groups.push(renderListGroup(changelistDef(cl), files, total, null));
         }
       }
       patchChildren(groupsEl, groups);
@@ -9471,7 +10044,7 @@ export class CommitViewProvider
     // selection to drift out of sync with the repository, nothing new to persist,
     // and every other surface (the badge, the commit count, an external git add
     // in a terminal) keeps agreeing with what you see.
-    function renderChecklist(data) {
+    function renderChecklist(data, total) {
       // ONE ROW PER FILE, merged by path.
       //
       // A partly staged file is in BOTH data.staged and data.unstaged — that is
@@ -9524,27 +10097,33 @@ export class CommitViewProvider
         });
       });
       all.sort(function (a, b) { return a.entry.path.localeCompare(b.entry.path); });
+      // A parked file is in its changelist's group, ticked or not — so the
+      // tick still means "in the index" and there is still one row per file —
+      // and out of this list, whose master tick never takes it (#122). A
+      // conflicted file stays here: it is not a staging question.
+      const inList = function (f) { return f.kind !== "merge" && parked[f.entry.path] ? parked[f.entry.path] : ""; };
+      const main = all.filter(function (f) { return !inList(f); });
 
       // The group and its header are built once and kept: what changes from
       // render to render (the master tick, the count, the rows it acts on)
       // is painted onto them below, and read by its handlers from __live.
       const group = keep("grp|ck", "", buildChecklistShell);
       const header = group.firstChild;
-      const checkedCount = all.filter(function (f) { return f.staged; }).length;
-      header.__live = { all: all, checkedCount: checkedCount };
-      const wantClass = "group group--all" + (all.length === 0 ? " empty" : "");
+      const checkedCount = main.filter(function (f) { return f.staged; }).length;
+      header.__live = { all: main, checkedCount: checkedCount };
+      const wantClass = "group group--all" + (main.length === 0 ? " empty" : "");
       if (group.className !== wantClass) group.className = wantClass;
       const master = header.querySelector(".ck-master");
-      master.checked = checkedCount > 0 && checkedCount === all.length;
+      master.checked = checkedCount > 0 && checkedCount === main.length;
       // A partly staged file is some of the changes included, too: the header
       // said "none" over a staged part.
       master.indeterminate = !master.checked &&
-        all.some(function (f) { return f.state !== "unstaged"; });
+        main.some(function (f) { return f.state !== "unstaged"; });
       const masterTip = master.checked ? l10nT("Uncheck all") : l10nT("Check all");
       if (master.dataset.tip !== masterTip) master.dataset.tip = masterTip;
       setAttr(header, "aria-checked", master.indeterminate ? "mixed" : master.checked ? "true" : "false");
-      setAttr(header, "aria-label", l10nT("Changes, {0}", countWords(all.length)));
-      header.querySelector(".gcount").textContent = String(all.length);
+      setAttr(header, "aria-label", l10nT("Changes, {0}", countWords(main.length)));
+      header.querySelector(".gcount").textContent = String(main.length);
 
       const stagedByPath = new Map();
       const kindByPath = new Map();
@@ -9590,17 +10169,23 @@ export class CommitViewProvider
       // visible and inert whenever the checkbox model was on.
       const nodes = [];
       if (layout === "tree") {
-        renderTreeInto(nodes, GROUP_DEFS[2], all.map(function (f) { return f.entry; }), {
+        renderTreeInto(nodes, GROUP_DEFS[2], main.map(function (f) { return f.entry; }), {
           defFor: defForEntry,
           tick: tickFor,
         });
       } else {
-        for (const f of all) {
+        for (const f of main) {
           renderFileRow(nodes, defForEntry(f.entry), f.entry, 1, tickFor(f.entry));
         }
       }
       patchChildren(group.lastChild, nodes);
-      return group;
+      const groups = [group];
+      for (const cl of changelists) {
+        const entries = all.filter(function (f) { return inList(f) === cl.id; })
+          .map(function (f) { return f.entry; });
+        groups.push(renderListGroup(changelistDef(cl), entries, total, { defFor: defForEntry, tick: tickFor }));
+      }
+      return groups;
     }
 
     /** The checkbox model's group and header, built once (see renderChecklist). */
@@ -9625,8 +10210,15 @@ export class CommitViewProvider
         // Aim at the state the user is asking for, not at a toggle of each row:
         // from indeterminate, one click should mean "include everything".
         if (live.checkedCount === live.all.length && live.all.length > 0) {
-          queueGroup("staged", "unstage");
-          vscode.postMessage({ type: "unstageAll" });
+          if (changelists.length === 0) {
+            queueGroup("staged", "unstage");
+            vscode.postMessage({ type: "unstageAll" });
+          } else {
+            // This list's files only: a parked file ticked by hand stays ticked.
+            const paths = live.all.map(function (f) { return f.entry.path; });
+            queueFiles(paths, "unstage");
+            vscode.postMessage({ type: "unstagePaths", paths: paths });
+          }
         } else {
           queueGroup("unstaged", "stage");
           vscode.postMessage({ type: "stageAllForCommit" });
@@ -9702,6 +10294,9 @@ export class CommitViewProvider
           fn: function () { vscode.postMessage({ type: "stashStaged" }); } });
         items.push({ icon: "git-stash", label: l10nT("Stash All Changes"),
           fn: function () { vscode.postMessage({ type: "stash" }); } });
+        items.push({ sep: true });
+        items.push({ icon: "new-folder", label: l10nT("New Changelist…"),
+          fn: function () { vscode.postMessage({ type: "newChangelist", paths: [] }); } });
         // The header's own button, for the keyboard (it is out of the tab order).
         items.push({ sep: true });
         items.push({ icon: "discard", label: l10nT("Discard All"), danger: true, fn: discardAllNow });
@@ -10043,6 +10638,11 @@ export class CommitViewProvider
             ? { icon: "git-stash", label: l10nT("Stash Everything Staged"), fn: () => vscode.postMessage({ type: "stashStaged" }) }
             : { icon: "git-stash", label: l10nT("Stash All Changes"), fn: () => vscode.postMessage({ type: "stash" }) });
         }
+        if (def.kind === "unstaged") {
+          items.push({ sep: true });
+          items.push({ icon: "new-folder", label: l10nT("New Changelist…"),
+            fn: () => vscode.postMessage({ type: "newChangelist", paths: [] }) });
+        }
         openActionMenu(def.label, items, header, null);
       };
       header.addEventListener("contextmenu", header.__menu);
@@ -10063,6 +10663,146 @@ export class CommitViewProvider
       header.__activate = () => setOpen(collapsed[collapseKey] === true);
       group.appendChild(header);
 
+      const body = el("div", "group-body");
+      body.setAttribute("role", "group");
+      group.appendChild(body);
+      return group;
+    }
+
+    // ── Changelists (#122) ─────────────────────────────────────────────
+    // A changelist's group holds the files parked in it: out of Unstaged (the
+    // checkbox model's Changes list) and out of every "everything" action,
+    // staged only by hand. Its rows are Unstaged's rows — the same keys,
+    // buttons and menus, as a file is in one place at a time — so a row's +
+    // still stages it. def.group keeps its folders and its collapse apart
+    // from Unstaged's, where the same folder can be too.
+    function changelistDef(cl) {
+      return { kind: "unstaged", group: "cl-" + cl.id, list: cl, label: cl.name, staged: false };
+    }
+
+    /**
+     * One changelist's group, in either model. opts is the checkbox model's
+     * (each row's own def and tick, as renderTreeInto takes them); null in
+     * the split model.
+     */
+    function renderListGroup(def, entries, total, opts) {
+      const collapseKey = "group:" + def.group;
+      const isCollapsed = collapsed[collapseKey] === true;
+      const group = keep("grp|" + def.group, "", function () { return buildChangelistShell(def); });
+      // Shown when empty, so it can be dropped onto, renamed and deleted —
+      // but not over a clean tree, which says only that it is clean.
+      const wantClass = "group group--changelist" + (total === 0 ? " empty" : "") +
+        (isCollapsed ? " collapsed" : "");
+      if (group.className !== wantClass) group.className = wantClass;
+      setAttr(group, "data-list", def.list.id);
+      const header = group.firstChild;
+      header.__def = def;
+      header.__list = entries;
+      header.__keys = entries.map(function (e) { return rowKey((opts ? opts.defFor(e) : def).kind, e.path); });
+      const glabel = header.querySelector(".glabel");
+      if (glabel.textContent !== def.label) glabel.textContent = def.label;
+      const tip = l10nT("{0} — a changelist: its files stay out of Stage All and Commit all until you stage them. Click to collapse, Ctrl/Cmd-click to select its files, right-click for its actions.", def.label);
+      if (header.dataset.tip !== tip) header.dataset.tip = tip;
+      setAttr(header, "aria-expanded", isCollapsed ? "false" : "true");
+      setAttr(header, "aria-label", l10nT("{0}, changelist, {1}", def.label, countWords(entries.length)));
+      const gcount = header.querySelector(".gcount");
+      if (gcount.textContent !== String(entries.length)) gcount.textContent = String(entries.length);
+      const stageBtn = header.querySelector(".group-actions .icon-btn");
+      if (stageBtn) stageBtn.disabled = entries.length === 0;
+
+      const nodes = [];
+      if (layout === "tree") {
+        renderTreeInto(nodes, def, entries, opts || undefined);
+      } else {
+        for (const e of entries) {
+          renderFileRow(nodes, opts ? opts.defFor(e) : def, e, 1, opts ? opts.tick(e) : null);
+        }
+      }
+      patchChildren(group.lastChild, nodes);
+      return group;
+    }
+
+    /** A changelist's group and header, built once per changelist (see renderListGroup). */
+    function buildChangelistShell(def) {
+      const collapseKey = "group:" + def.group;
+      const group = el("div", "group group--changelist");
+      group.setAttribute("role", "none");
+      const header = el("div", "group-header");
+      header.tabIndex = -1;
+      header.setAttribute("role", "treeitem");
+      header.setAttribute("aria-level", "1");
+      header.dataset.tkey = "g:" + def.group;
+      header.__def = def;
+      const twisty = el("span", "twisty", ICON_CHEVRON);
+      const gdot = el("span", "gdot");
+      const glabel = el("span", "glabel");
+      glabel.textContent = def.label;
+      const gcount = el("span", "gcount");
+      const paths = () => (header.__list || []).map((e) => e.path);
+      const selectAll = () => {
+        const keys = header.__keys || [];
+        selectedRows.forEach((k) => { if (selScope(k) !== "tree") selectedRows.delete(k); });
+        const allOn = keys.length > 0 && keys.every((k) => selectedRows.has(k));
+        for (let i = 0; i < keys.length; i++) {
+          if (allOn) selectedRows.delete(keys[i]);
+          else selectedRows.add(keys[i]);
+        }
+        selectionAnchor = keys.length > 0 ? keys[keys.length - 1] : null;
+        paintSelection();
+      };
+      // Staging a changelist's files is always by hand — this button is the
+      // hand: "Stage All" here means this changelist's files, nothing else.
+      const stageAll = () => {
+        const p = paths();
+        if (p.length === 0) return;
+        queueFiles(p, "stage");
+        vscode.postMessage({ type: "stagePaths", paths: p });
+      };
+      const actions = el("span", "group-actions");
+      actions.appendChild(rowBtn(ICON_STAGE, l10nT("Stage All in This Changelist"), (ev) => { ev.stopPropagation(); stageAll(); }));
+      header.addEventListener("click", (ev) => {
+        if (!(ev.ctrlKey || ev.metaKey)) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        selectAll();
+      });
+      header.__menu = (ev) => {
+        if (ev) ev.preventDefault();
+        const live = header.__def;
+        const n = (header.__list || []).length;
+        const items = [];
+        if (n > 0) {
+          items.push({ icon: "add", label: l10nT("Stage All in This Changelist"), fn: stageAll });
+          items.push({ sep: true });
+        }
+        items.push({ icon: "edit", label: l10nT("Rename Changelist…"),
+          fn: () => vscode.postMessage({ type: "renameChangelist", list: live.list.id }) });
+        items.push({ icon: "trash", label: l10nT("Delete Changelist"),
+          fn: () => vscode.postMessage({ type: "deleteChangelist", list: live.list.id }) });
+        if (n > 0) {
+          items.push({ sep: true });
+          items.push({ icon: "check-all", label: l10nT("Select All (") + n + ")", fn: () => {
+            selectedRows.clear();
+            selectAll();
+          } });
+          items.push({ icon: "git-stash", label: l10nT("Stash These Files"),
+            fn: () => vscode.postMessage({ type: "stashPaths", paths: paths() }) });
+        }
+        openActionMenu(live.label, items, header, null);
+      };
+      header.addEventListener("contextmenu", header.__menu);
+      header.append(twisty, gdot, glabel, actions, gcount);
+      const setOpen = (open) => {
+        collapsed[collapseKey] = !open;
+        render();
+      };
+      header.addEventListener("click", (ev) => {
+        if (ev.ctrlKey || ev.metaKey) return;
+        setOpen(collapsed[collapseKey] === true);
+      });
+      header.__expand = setOpen;
+      header.__activate = () => setOpen(collapsed[collapseKey] === true);
+      group.appendChild(header);
       const body = el("div", "group-body");
       body.setAttribute("role", "group");
       group.appendChild(body);
@@ -10095,12 +10835,15 @@ export class CommitViewProvider
       // Folders first (alphabetical), then files.
       const dirs = [...node.dirs.values()].sort((a, b) =>
         a.name.localeCompare(b.name));
+      // A changelist's folders are its own: the same folder can be in
+      // Unstaged and in a changelist at once (def.group tells them apart).
+      const gk = def.group || def.kind;
       for (const dir of dirs) {
-        const key = "folder:" + def.kind + ":" + dir.path;
+        const key = "folder:" + gk + ":" + dir.path;
         folderKeyAccumulator.push(key);
         const isCollapsed = collapsed[key] === true;
         const row = keep(
-          "fold|" + stagingModel + "|" + def.kind + "|" + dir.path,
+          "fold|" + stagingModel + "|" + gk + "|" + dir.path,
           dir.name + "|" + depth,
           function () { return buildFolderRow(def, dir.name, dir.path, key, depth); },
         );
@@ -10128,7 +10871,7 @@ export class CommitViewProvider
       // It opens and closes like a group header: a treeitem one level in.
       row.setAttribute("role", "treeitem");
       row.setAttribute("aria-level", String(depth + 1));
-      row.dataset.tkey = "d:" + stagingModel + ":" + def.kind + ":" + path;
+      row.dataset.tkey = "d:" + stagingModel + ":" + (def.group || def.kind) + ":" + path;
       row.appendChild(el("span", "twisty", ICON_CHEVRON));
       row.appendChild(el("span", "file-icon folder-icon", ICON_FOLDER));
       const nameEl = el("span", "name");
@@ -10174,6 +10917,10 @@ export class CommitViewProvider
           items.push({ sep: true });
           items.push({ icon: "git-stash", label: l10nT("Stash This Folder"),
             fn: () => vscode.postMessage({ type: "stashPaths", paths: row.__paths }) });
+        }
+        if (def.kind === "unstaged") {
+          items.push({ icon: "list-unordered", label: l10nT("Move to Changelist…"),
+            fn: () => vscode.postMessage({ type: "moveToChangelist", paths: row.__paths }) });
         }
         openActionMenu(name, items, row, "folder");
       };
@@ -10224,6 +10971,7 @@ export class CommitViewProvider
         return r;
       });
       paintRowSelected(row);
+      paintRowOpen(row);
       nodes.push(row);
       if (tick && tick.expandable) {
         const open = expandedHunks.has(e.path);
@@ -10300,9 +11048,14 @@ export class CommitViewProvider
       status.setAttribute("aria-hidden", "true");
       row.appendChild(status);
 
-      const open = () => vscode.postMessage({
-        type: "openDiff", path: e.path, staged: !!def.staged,
-      });
+      const open = () => {
+        // Its diff opens: its row is the lit one now (#165). Not a conflicted
+        // file's, which opens in the merge editor, not a diff.
+        if (!conflict && def.kind !== "merge") {
+          paintOpenDiff(takeOpenDiff({ kind: def.kind, path: e.path }));
+        }
+        vscode.postMessage({ type: "openDiff", path: e.path, staged: !!def.staged });
+      };
       const menu = (ev) => {
         ev.preventDefault();
         // Right-clicking a row OUTSIDE the selection acts on that row, and
@@ -10334,6 +11087,14 @@ export class CommitViewProvider
             items.push({ icon: "discard", label: l10nT("Discard Changes"), danger: true,
               fn: () => vscode.postMessage({ type: "discard", path: e.path }) });
           }
+        }
+        // Park it in a changelist (#122) — or move it on, or back. Not a
+        // conflicted file, and in the split model only its unstaged row: a
+        // changelist holds the work still to stage.
+        if (!conflict && (def.kind === "unstaged" || (stagingModel === "checkboxes" && def.kind !== "merge"))) {
+          items.push({ sep: true });
+          items.push({ icon: "list-unordered", label: l10nT("Move to Changelist…"),
+            fn: () => vscode.postMessage({ type: "moveToChangelist", paths: [e.path] }) });
         }
         items.push({ sep: true });
         items.push({ icon: "git-stash", label: l10nT("Stash This File"),
@@ -11328,6 +12089,8 @@ export class CommitViewProvider
         reconcilePending(authState);
         lastState = applyPending(authState);
         stagedCount = lastState.staged.length;
+        changelists = Array.isArray(msg.changelists) ? msg.changelists : [];
+        parked = Object.assign(Object.create(null), msg.parked || {});
         // From the MESSAGE, not from lastState: applyPending() rebuilds lastState
         // out of the three file lists, so anything else on the payload is dropped.
         stagingModel = msg.stagingModel || "split";
@@ -11360,13 +12123,21 @@ export class CommitViewProvider
           signoff.checked = true;
         }
         renderCount();
+        // The open file's row (#165): the state says which, for this
+        // repository; absent, none is. Painted after the render, which may
+        // have made its row.
+        const openMoved = takeOpenDiff(msg.activeFile);
         renderIfChanged();
+        paintOpenDiff(openMoved);
         // The stash list: absent means "not read yet, keep what is shown".
         if (Array.isArray(msg.stashes)) {
           takeStashList(msg.stashes);
           reconcileStashPending();
         }
         renderStashesIfChanged();
+      } else if (msg.type === "activeFile") {
+        // The open diff's tab was switched to, replaced or closed (#165).
+        paintOpenDiff(takeOpenDiff(msg));
       } else if (msg.type === "stashFilesRead") {
         // The files of a stash the list carried as a count, read when it opened.
         stashReading.delete(msg.sha);

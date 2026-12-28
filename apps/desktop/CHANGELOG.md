@@ -9,6 +9,249 @@ The VS Code / Cursor extension has its own changelog at
 separately — desktop releases are tagged `app-v*`, extension releases `ext-v*` —
 but they share the same engine, so most Git behaviour lands in both at once.
 
+## [2.13.0] - 2026-12-16
+
+### Added
+- **Merge a branch into any branch, not only the one you are on.** "Merge
+  feature into…" in a branch's, a remote branch's or a tag's ⋯ menu (the
+  current branch's too) and on a graph chip asks which local branch to merge
+  into, the checked-out one first. Pull main into a feature branch, or bring
+  a release into an environment's branch, without switching first. A branch
+  with nothing of its own is fast-forwarded where it stands: no checkout,
+  your working tree untouched, and refused if it moved while you were being
+  asked; Undo puts it back. One that needs a merge commit is checked out
+  first (Stash & Retry if your changes are in the way), merged as any merge
+  is, and then offers to switch you back. A branch that already has
+  everything says so, and one checked out in another worktree says where.
+  ([#173](https://github.com/GitStudioHQ/gitstudio/issues/173))
+- **A menu for a changed file or folder in a commit's details.** Right-clicking
+  a file under Files changed — for one commit or for several selected — offers
+  Open Changes, Open File, Reveal in Finder (Show in Explorer, Show in file
+  manager), Copy Path and Copy Relative Path; a folder in the tree offers
+  Expand All Folders and Collapse All Folders for everything under it, and
+  its reveal and copy items. Shift+F10 or the menu key opens it from the
+  keyboard. A right-click there used to do nothing.
+  ([#172](https://github.com/GitStudioHQ/gitstudio/issues/172))
+- **Fetch, Pull, Push and Publish as separate buttons.** Settings ▸
+  Appearance ▸ "Show separate Fetch, Pull, Push, and Publish buttons" puts
+  each sync action in the top bar on its own, with the commits to pull or
+  push counted on its button, instead of one button and a menu. Thanks to
+  [@billdwhite](https://github.com/billdwhite)
+  ([#170](https://github.com/GitStudioHQ/gitstudio/pull/170)).
+- **Previous and next change in the split diff.** The split view's header has
+  ↑ and ↓ buttons (Shift+F7 / F7), and a diff opens on its first change.
+  Thanks to [@billdwhite](https://github.com/billdwhite)
+  ([#175](https://github.com/GitStudioHQ/gitstudio/pull/175)).
+- **Pop stash from the Changes toolbar.** A Pop stash button beside Stash
+  applies the newest stash and removes it — the way back from a Stash. Stash
+  is disabled while there is nothing to stash, and Pop while there is no
+  stash. Thanks to [@billdwhite](https://github.com/billdwhite)
+  ([#176](https://github.com/GitStudioHQ/gitstudio/pull/176)).
+- **The Branches list shows where you are.** The current branch's row is
+  bold and lit; right-clicking a row opens its menu at the pointer; and
+  ⌘-click (Ctrl-click on Windows and Linux) checks a branch out instead of
+  opening its page. Thanks to [@billdwhite](https://github.com/billdwhite)
+  ([#174](https://github.com/GitStudioHQ/gitstudio/pull/174)).
+
+### Fixed
+- With the bottom panel (terminal, output) open, the view above it could not
+  scroll to its end — the last branches, files or lines sat under the panel.
+  Views now end above it and resize with it. Thanks to
+  [@billdwhite](https://github.com/billdwhite)
+  ([#177](https://github.com/GitStudioHQ/gitstudio/pull/177)).
+- A repository tab kept counting changes you had just committed until the
+  next fetch. It now clears as soon as the files settle, and so do Home's and
+  the Repositories screen's counts. Thanks to
+  [@billdwhite](https://github.com/billdwhite)
+  ([#171](https://github.com/GitStudioHQ/gitstudio/pull/171)).
+
+## [2.12.0] - 2026-12-04
+
+### Fixed
+- An email address link on a computer with no email app says so and offers to
+  copy the address; it used to do nothing (Windows).
+- Pull on a branch set to pull from several branches at once says so, instead
+  of git's "Cannot fast-forward to multiple branches", and setting the branch
+  it tracks now leaves only the one chosen (git added it to the list).
+- DOMPurify, which cleans the HTML the app renders, is updated to
+  3.5.1 for its security fixes.
+- Opening a file when no editor is set up, for a file type no app on the
+  computer opens, says so and points to Settings ▸ Editors.
+
+## [2.11.0] - 2026-11-28
+
+### Added
+- **Files changed for several commits.** With two or more commits selected in
+  the graph, the "N commits selected" summary lists the files they
+  changed together, as a list or a tree, and a click opens a file's diff
+  across them. A run of consecutive commits is shown as one change, the way
+  squashing them would make it. For any other selection, each file's diff goes
+  from before the first selected commit that changed it to after the last, and
+  the summary says it can include commits in between.
+  ([#161](https://github.com/GitStudioHQ/gitstudio/issues/161))
+
+### Changed
+- **The file whose diff is open stays highlighted in the commit's Files
+  changed,** and closing the diff clears it.
+  ([#158](https://github.com/GitStudioHQ/gitstudio/issues/158))
+- **A Codex or Gemini CLI chat runs that CLI.** It used to start Claude Code,
+  and said Claude Code wasn't installed when only Codex or Gemini was.
+- **Crash reports send only what helps fix a failure.** For a failed git
+  command: its subcommand and options, never its arguments, and git's error
+  lines, not the rest of its output. For an error: its call frames without
+  folders, and the system's error code. Failures caused by your network,
+  credentials or working tree aren't reported at all. See PRIVACY.md.
+
+### Fixed
+- **Tags show in every Show branches scope** of the Commit Graph.
+  ([#159](https://github.com/GitStudioHQ/gitstudio/issues/159))
+- A branch with no commits yet no longer fails with "Couldn't load history";
+  the other branches are shown, and a scope that shows nothing keeps its Show
+  branches picker so you can widen it.
+- **Open in finds its editor.** A custom editor given as a command name (like
+  `hx`) or as a path with spaces is found the way your terminal would find it,
+  and a macOS app given by path or name opens. An editor moved, updated or
+  uninstalled since it was found is looked for again. When one really can't be
+  found, it says which program. Windows: an editor's `.cmd` launcher no longer
+  breaks on folders with spaces or `&`, and the installed `.exe` is used when
+  there is one.
+- **Claude Code, Codex and the Gemini CLI are found where they're installed**
+  even when GitStudio was opened from the Dock or Start menu, and
+  npm-installed CLIs run on Windows. Prompts reach the CLI however long they
+  are, Cancel stops the CLI's whole process tree, and a CLI that isn't
+  installed says how to install it.
+- A clone that ssh refused says ssh's reason (such as "Permission denied
+  (publickey)"), not only "Could not read from remote repository."
+- Cherry-picking or reverting a commit the branch already has, from the
+  graph, refreshes to show the cherry-pick or revert git left stopped, so it
+  can be skipped or continued.
+- Crash reports no longer carry the names of self-hosted servers, proxies,
+  accounts or organisations, and are no longer filed for a clone of an address
+  that isn't a repository, proxy and `git://` lookup failures, unrelated
+  histories, Publish or tag Push with no remote, a missing CLI, a cancelled AI
+  request, or Git disappearing while the app is open.
+
+## [2.10.0] - 2026-11-07
+
+### Added
+- **Cherry-pick and revert a merge commit.** The app asks which side, as the
+  extension does: for a cherry-pick, the changes that were merged in or those
+  of the branch it was merged into; for a revert, which branch to keep. Every
+  parent of an octopus merge is offered. It used to refuse and name the git
+  command to run instead.
+
+### Changed
+- **Change a connection's models from the provider's list.** Each model
+  field lists what the provider offers for that connection; a new connection
+  still starts on its provider's defaults. Azure OpenAI now starts on
+  OpenAI's current models instead of gpt-4o. Adding a Custom connection no
+  longer says "Ready to use" before it has a model.
+
+## [2.9.0] - 2026-11-07
+
+### Added
+- **Open a changed file in your editor from the commit details.** Each changed
+  file's row in the graph's details pane has an Open working tree file button:
+  the file as it is on disk now, in your favourite editor from Settings →
+  Editors (the app your system opens it with when none is installed). A file
+  the commit touched that has since been deleted or renamed is said so.
+- **Where every comparison starts.** Settings → Code and comparisons sets the
+  whitespace handling (Do not ignore, Trim whitespaces) and the highlight
+  (Highlight words, Highlight lines) of every comparison in the app. It
+  applies at once; the whitespace button in Changes still flips it for the
+  file on screen. Both arrive from the extension, where
+  [@Albelt](https://github.com/Albelt) added them
+  ([#146](https://github.com/GitStudioHQ/gitstudio/pull/146)).
+
+### Fixed
+- **Push, Pull and Set upstream answer before git does.** Push with no branch
+  checked out says so and offers New branch…; Pull on a branch that tracks
+  nothing offers Publish branch; Set upstream to a remote branch not fetched
+  yet fetches it first.
+- Stage all, with a conflict held back, no longer fails on a file the merge
+  deleted, and a file named like a pattern (`[f].txt`) can no longer stage the
+  conflicted file it matches.
+- Staging selected lines says what is there: no changes in the selection,
+  already staged, or nothing staged to unstage.
+- GitHub: creating a pull request or posting a review that GitHub refuses
+  shows GitHub's reason ("A pull request already exists…") instead of
+  "Validation Failed". My Work says why it couldn't reach GitHub.
+- AI: preset defaults moved off models their providers retired (Gemini 2.5,
+  Groq's Llama 3, DeepSeek chat/reasoner, Together's Llama 3.3, OpenAI's
+  GPT-4o), and connections still on an old default follow; the Test button no
+  longer fails reasoning models, and Gemini's key and region refusals say what
+  they are.
+- Cherry-pick or revert of a single merge commit is refused with how to do it,
+  instead of git's error.
+- Crash reports no longer file the user's own situation (a refused push,
+  credentials, the network, a conflict, an update download the network
+  dropped) — only failures GitStudio may have caused.
+
+## [2.8.0] - 2026-11-02
+
+### Added
+- **Editor font size.** Settings → Code and comparisons sets the font size of
+  every code, diff, commit-changes and merge editor (6–72 px, default 12.5),
+  without zooming the rest of the window the way ⌘/Ctrl + Shift + +/− does. It
+  applies at once to the editors already open and is remembered across
+  restarts. Thanks to [@billdwhite](https://github.com/billdwhite)
+  ([#140](https://github.com/GitStudioHQ/gitstudio/pull/140)).
+- **Merge a branch or tag from the commit graph.** Right-click a branch, remote
+  branch or tag label in Commits for **Merge 'x' into y**. It asks first,
+  offers Stash & Retry when uncommitted changes are in the way, and writes the
+  merge message itself ("Merge branch 'x' into y"), as `git merge --no-edit`
+  would. A tag's ⋯ menu in Branches has **Merge into current** too: tags can
+  be merged now, recorded as "Merge tag 'v1'" with an annotated tag's message
+  ([#141](https://github.com/GitStudioHQ/gitstudio/issues/141)).
+
+## [2.7.1] - 2026-10-25
+
+### Fixed
+- **GitHub sign-in works behind a proxy.** On a network that reaches the
+  internet only through a proxy, Sign in with GitHub failed with "Couldn't
+  reach GitHub", and so did every other GitHub view, the update check and
+  cloud AI providers: those requests connected directly and never used the
+  system proxy. They now go out the same way the rest of the app does,
+  through the system proxy or PAC script. Local model servers (Ollama, LM
+  Studio) are still reached directly. When a request does fail, the message
+  now says why and which address, for example "Couldn't reach GitHub
+  (ERR_PROXY_CONNECTION_FAILED) — github.com/login/device/code"
+  ([#133](https://github.com/GitStudioHQ/gitstudio/issues/133)).
+
+### Security
+- Electron 42.11.18 (from 41.10.7, which no longer receives fixes), with the
+  security fixes Electron and Chromium shipped since, and DOMPurify 3.4.17
+  for the Markdown sanitizer.
+
+## [2.7.0] - 2026-10-19
+
+### Fixed
+- **A column you turn on shows when there is room.** Below a fixed width the
+  Commit Graph dropped Date and SHA even when they fit, so ticking them in the
+  Columns menu could do nothing. The commit message now gives way first, and
+  a column that truly can't fit is
+  named in the Columns menu ("SHA hidden — panel too narrow")
+  ([#124](https://github.com/GitStudioHQ/gitstudio/issues/124)).
+
+## [2.6.2] - 2026-10-14
+
+### Fixed
+- **A pull request with no CI says "No checks".** GitHub reports a commit with
+  no status checks as pending, so a merged PR with no CI at all read "Pending"
+  beside "Checks (0)" and the page kept re-checking it. The Checks state now
+  combines the status checks with the check runs (GitHub Actions): blank when
+  there are neither, and the page keeps refreshing only while something is
+  actually running.
+
+## [2.6.1] - 2026-10-13
+
+### Fixed
+- **The commit menu fits the window.** Near the bottom of a short window, the
+  graph's commit and branch-chip menus ran past the edge with no way to reach
+  their last items. They now open upward when there is no room below, scroll
+  when they are taller than the window, and close when you switch to another
+  app ([#103](https://github.com/GitStudioHQ/gitstudio/issues/103)).
+
 ## [2.6.0] - 2026-10-12
 
 ### Added

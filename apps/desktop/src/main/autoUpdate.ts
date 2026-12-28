@@ -25,6 +25,8 @@ import { createWriteStream } from "node:fs";
 import { rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import type { IpcEvents, OkResult, UpdateCheckResult } from "../shared/ipc";
+import { netFetch } from "./netFetch";
+import { networkReason } from "@gitstudio/ai/networkReason";
 
 export interface AutoUpdateOptions {
   isDev: boolean;
@@ -250,7 +252,7 @@ export function initAutoUpdate(opts: AutoUpdateOptions): UpdateManager {
     if (state === "downloading") return { status: "downloading", current, version: availableVersion };
     if (state === "ready") return { status: "ready", current, version: availableVersion };
     try {
-      const res = await fetch(RELEASES_API, {
+      const res = await netFetch(RELEASES_API, {
         headers: { Accept: "application/vnd.github+json" },
         signal: AbortSignal.timeout(10_000),
       });
@@ -306,14 +308,19 @@ export function initAutoUpdate(opts: AutoUpdateOptions): UpdateManager {
     if (!macAsset) {
       // The release exists but has no matching mac asset (e.g. a partial
       // upload) — send the user to the release page rather than dead-ending.
-      void shell.openExternal(RELEASES_PAGE);
-      return { ok: false, message: l10n.t("Couldn't find a macOS download — opened the releases page.") };
+      const opened = await shell.openExternal(RELEASES_PAGE).then(() => true, () => false);
+      return {
+        ok: false,
+        message: opened
+          ? l10n.t("Couldn't find a macOS download — opened the releases page.")
+          : l10n.t("Couldn't find a macOS download. It's on the releases page: {0}", RELEASES_PAGE),
+      };
     }
     state = "downloading";
     const dest = join(app.getPath("downloads"), macAsset.name);
     const tmp = `${dest}.part`;
     try {
-      const res = await fetch(macAsset.url, {
+      const res = await netFetch(macAsset.url, {
         redirect: "follow",
         signal: AbortSignal.timeout(15 * 60_000),
       });
@@ -345,7 +352,7 @@ export function initAutoUpdate(opts: AutoUpdateOptions): UpdateManager {
     } catch (e) {
       state = "available";
       void unlink(tmp).catch(() => {});
-      return { ok: false, message: e instanceof Error ? e.message : l10n.t("The download failed.") };
+      return downloadFailure(e);
     }
   };
 
@@ -438,7 +445,7 @@ export function initAutoUpdate(opts: AutoUpdateOptions): UpdateManager {
       return { ok: true };
     } catch (e) {
       state = "available";
-      return { ok: false, message: e instanceof Error ? e.message : l10n.t("The download failed.") };
+      return downloadFailure(e);
     }
   };
 
@@ -500,3 +507,22 @@ export function initAutoUpdate(opts: AutoUpdateOptions): UpdateManager {
 
   return manager;
 }
+
+/**
+ * A download that failed. When the network did not carry it — offline, a
+ * timeout, a dropped or refused connection ("The operation was aborted due to
+ * timeout", "fetch failed": reports #61, #62) — that is the user's network, and
+ * the answer is `expected`: shown, retried by the user, never crash-reported.
+ * Anything else (a file we could not write, a release with no asset) reports.
+ */
+export function downloadFailure(e: unknown): OkResult {
+  const message = e instanceof Error ? e.message : l10n.t("The download failed.");
+  const reason = networkReason(e);
+  const network =
+    (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError" || e.message === "fetch failed")) ||
+    (reason !== undefined && /^(?:ENOTFOUND|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EPIPE|UND_ERR_[A-Z_]+|ERR_(?:NETWORK|INTERNET|NAME|CONNECTION|TIMED|PROXY|SSL|CERT|ADDRESS)[A-Z0-9_]*|TimeoutError)$/.test(reason));
+  return network
+    ? { ok: false, expected: true, message: l10n.t("The download didn't finish — check your connection and try again. ({0})", reason ?? message) }
+    : { ok: false, message };
+}
+

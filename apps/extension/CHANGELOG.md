@@ -4,6 +4,320 @@ All notable changes to **GitStudio** are documented here. This project adheres t
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.28.0] - 2026-12-16
+
+### Added
+- **Merge a branch into any branch, not only the one you are on.** "Merge
+  'feature' into…" — in the Changes view's branch menu, beside "Merge … into
+  <current>", on every branch (the current one too), remote branch and tag; on
+  a Commit Graph chip; and as **GitStudio: Merge Branch into…** in the Command
+  Palette — asks which local branch to merge into, the checked-out one first.
+  Pull main into a feature branch, or bring a release into an environment's
+  branch, without switching first. A branch with nothing of its own is
+  fast-forwarded where it stands: no checkout, your working tree untouched,
+  and refused if it moved while you were being asked; Undo puts it back. One
+  that needs a merge commit is checked out first (Stash & Retry if your
+  changes are in the way), merged with conflicts and Undo as any merge, and
+  then offers to switch you back. A branch that already has everything says
+  so, and one checked out in another worktree says where.
+  ([#173](https://github.com/GitStudioHQ/gitstudio/issues/173))
+- **A menu for a changed file or folder in the Commit Graph's details.**
+  Right-clicking a file under Files changed — for one commit or for several
+  selected — offers Open Changes, Open File, Reveal in Explorer View (or in
+  the operating system's file manager when the repository is outside the
+  workspace), Reveal in Finder / File Explorer / File Manager, Copy Path,
+  Copy Relative Path and Show File History; a folder in the tree offers
+  Expand All Folders and Collapse All Folders for everything under it, and
+  its reveal and copy items. Shift+F10 or the menu key opens it from the
+  keyboard. It used to show only the browser's Cut, Copy and Paste.
+  ([#172](https://github.com/GitStudioHQ/gitstudio/issues/172))
+
+### Fixed
+- Show File History run on a file — from the Explorer or an editor's title —
+  shows that file's history, not the history of whichever file is open in the
+  active editor.
+- Next Change in a diff now reaches a deletion at the very end of a file; it
+  used to stop short of it. Thanks to
+  [@billdwhite](https://github.com/billdwhite)
+  ([#175](https://github.com/GitStudioHQ/gitstudio/pull/175)).
+
+## [1.27.0] - 2026-12-04
+
+### Added
+- **Filter the Compare view's commits.** The Commits tab has a filter box like
+  the Files tab's: it matches a commit's whole message (so a ticket number in
+  the body finds it), the start of its SHA, and its author's name or email,
+  and says how many match. When nothing matches it says so. A comparison of
+  more than 400 commits is searched past the 400 shown, up to its newest
+  20,000, and says so when it stops there. Escape clears either box.
+  ([#166](https://github.com/GitStudioHQ/gitstudio/issues/166))
+
+### Changed
+- **The file whose diff is open stays highlighted in the Changes list,** as in
+  the Commit Graph's Files changed: switching between its diff tabs moves the
+  highlight, closing the diff clears it, and the keyboard follows it.
+  ([#165](https://github.com/GitStudioHQ/gitstudio/issues/165))
+
+### Fixed
+- Pull on a branch set to pull from several branches at once says so, instead
+  of git's "Cannot fast-forward to multiple branches", and setting the branch
+  it tracks now leaves only the one chosen (git added it to the list).
+- DOMPurify, which cleans the HTML the editor views render, is updated to
+  3.5.1 for its security fixes.
+
+## [1.26.0] - 2026-11-28
+
+### Added
+- **Files changed for several commits.** With two or more commits selected in
+  the Commit Graph, the "N commits selected" summary lists the files they
+  changed together, as a list or a tree, and a click opens a file's diff
+  across them. A run of consecutive commits is shown as one change, the way
+  squashing them would make it. For any other selection, each file's diff goes
+  from before the first selected commit that changed it to after the last, and
+  the summary says it can include commits in between.
+  ([#161](https://github.com/GitStudioHQ/gitstudio/issues/161))
+- **Highlight changed lines.** An option, off by default:
+  `gitstudio.staging.highlightChangedLines` gives added and modified lines a
+  full-width background in ordinary editor tabs, and marks where lines were
+  removed ("2 lines deleted above"), for themes where the gutter marks are
+  easy to miss. Added and removed lines take your theme's diff colours,
+  modified lines a blue, and all three can be changed with
+  `gitstudio.changedLines.addedBackground`, `.modifiedBackground` and
+  `.deletedBackground` in `workbench.colorCustomizations`. Diff editors
+  are left as they are, and files not committed yet aren't painted.
+  ([#160](https://github.com/GitStudioHQ/gitstudio/issues/160))
+
+### Changed
+- **The file whose diff is open stays highlighted in the graph's Files
+  changed,** as a list or a tree. Switching to another of the commit's diff
+  tabs moves the highlight, and closing the diff clears it. Space opens a
+  file's diff and keeps the keyboard in the list, so you can step through
+  them. ([#158](https://github.com/GitStudioHQ/gitstudio/issues/158))
+- **Crash reports send only what helps fix a failure.** For a failed git
+  command: its subcommand and options, never its arguments, and git's error
+  lines, not the rest of its output. For an error: its call frames without
+  folders, and the system's error code. Failures caused by your network,
+  credentials or working tree aren't reported at all. See PRIVACY.md.
+
+### Fixed
+- **Tags show in every Show branches scope.** Current branch, Current +
+  upstream and Local only drew no tags at all.
+  ([#159](https://github.com/GitStudioHQ/gitstudio/issues/159))
+- On a branch with no commits yet (an orphan branch, or a fetched repository
+  before its first checkout), the Commit Graph shows the other branches
+  instead of "No commits yet".
+- Windows: an npm-installed `claude`, `codex` or `gemini` CLI now runs (every
+  request came back empty), prompts reach the CLI however long they are, and
+  Cancel stops the CLI's whole process tree.
+- Crash reports no longer carry the names of self-hosted servers, proxies,
+  accounts or organisations, and are no longer filed for a cherry-pick or
+  revert refused over local changes, proxy failures, unrelated histories, or
+  VS Code cancelling a request while a window reloads.
+
+## [1.25.0] - 2026-11-07
+
+### Changed
+- **Every provider starts on its own default model, and you can change it.**
+  The model settings used to default to OpenAI's gpt-4o-mini / gpt-4o for
+  every endpoint, so Groq, OpenRouter or a local server was sent OpenAI's
+  model. Left empty, they now mean the defaults of the provider your base URL
+  points at — the same ones the desktop app uses (OpenAI's are now
+  gpt-6-luna / gpt-6.1-terra / gpt-6.1-sol). Each card in the AI panel
+  starts on its provider's default and lists the models you can switch to. A
+  detected list no longer replaces a cloud default (it took the first,
+  alphabetically — "babbage-002" for an OpenAI key); for Ollama or LM Studio
+  the default becomes a model the server actually has.
+
+### Fixed
+- **OpenAI's reasoning models work.** The o-series and gpt-5 and later
+  answered every request with HTTP 400, because GitStudio sent them
+  `max_tokens`; they now get `max_completion_tokens`, with low reasoning
+  effort for these short tasks.
+
+## [1.24.0] - 2026-11-07
+
+### Added
+- **Open a changed file itself from the commit details.** Each changed file's
+  row in the graph's details pane has an Open working tree file button beside
+  the diff its click opens: the file as it is on disk now, in the editor VS
+  Code gives it (an image opens as an image). It shows on the row's hover. A
+  file the commit touched that has since been deleted or renamed is said so.
+- **Where GitStudio's comparison starts.** `gitstudio.diff.whitespace` (Do not
+  ignore, Trim whitespaces, Ignore whitespaces) and `gitstudio.diff.highlight`
+  (Highlight words, Highlight lines) preset the comparison's two toolbar
+  choices for every diff it opens; the toolbar still changes them for one
+  diff. VS Code's own diff editor keeps `diffEditor.ignoreTrimWhitespace`.
+  Thanks to [@Albelt](https://github.com/Albelt)
+  ([#146](https://github.com/GitStudioHQ/gitstudio/pull/146)).
+
+### Fixed
+- **Editing a heavily changed file no longer freezes the window.** With every
+  line of a large file changed (a 3,000-line file rewritten, or emptied to be
+  rewritten), each pause in typing, and each stage, froze VS Code for up to
+  five seconds while GitStudio worked out which changes are staged. That work
+  now runs on a background thread, and an edit stops it for the text it has
+  replaced; the editor stays responsive however large the change
+  ([#145](https://github.com/GitStudioHQ/gitstudio/issues/145)).
+- A long commit message no longer runs under the Review changes with AI
+  button: the text wraps before both of the box's buttons
+  ([#147](https://github.com/GitStudioHQ/gitstudio/issues/147)).
+- **Cherry-pick a merge commit.** It asks which side is the mainline, as Revert
+  does, instead of failing with git's "is a merge but no -m option was given".
+- Continue or Skip in the Interactive Rebase panel, after the rebase was
+  finished elsewhere (a terminal, VS Code's Git), no longer runs git and fails:
+  the panel says the rebase is over and closes.
+- Create tag or branch on a commit that is not in the repository says so,
+  instead of git's "trying to write ref … with nonexistent object".
+- AI: the Test button no longer fails a reasoning model that spends its reply
+  thinking, and the OpenRouter and Groq defaults moved off models their
+  providers retired.
+- Crash reports no longer file the user's own situation — a push the remote
+  refused, credentials, the network, a conflict, a name already taken — only
+  failures GitStudio may have caused.
+
+## [1.23.0] - 2026-11-02
+
+### Added
+- **Merge a branch or tag from the commit graph.** Right-click a branch, remote
+  branch or tag label in the graph (or the sidebar's commit list) for
+  **Merge 'x' into y**. It asks first, offers Stash & Retry when uncommitted
+  changes are in the way, reports conflicts, can be undone, and writes the
+  merge message itself ("Merge branch 'x' into y"), as `git merge --no-edit`
+  would ([#141](https://github.com/GitStudioHQ/gitstudio/issues/141)).
+
+### Fixed
+- Merging a tag recorded "Merge tag 'refs/tags/v1'". It now reads
+  "Merge tag 'v1'", with an annotated tag's message under it, as git writes it.
+
+## [1.22.0] - 2026-10-19
+
+### Added
+- **Stage and unstage from the code.** Rest the pointer on a changed line, in
+  the editor or on the changed side of a diff, and a hover offers Stage change
+  or Unstage change (Stage the rest for a partly staged change). With lines
+  selected it also offers Stage selected lines. It stages exactly what the
+  line-number menu stages, untracked files included, and blame's hover no
+  longer adds its "Uncommitted changes" note under the links. From the keyboard: Show
+  or Focus Hover twice, then Tab to a link. Turn it off with
+  `gitstudio.staging.hoverActions`
+  ([#87](https://github.com/GitStudioHQ/gitstudio/issues/87)).
+- **Stage and Unstage above each change (opt-in).** Turn on
+  `gitstudio.staging.codeLens` for the same links as a CodeLens above every
+  change. A diff editor shows them only while VS Code's Diff Editor: Code Lens
+  setting is on.
+- **Compare a commit with a branch, a tag or another commit.** Right-click
+  any commit in the Commit Graph and choose Compare With…, then pick a local
+  branch, a remote branch or a tag, or enter a commit SHA. The Compare panel
+  opens on every difference between the two, with its changed files and
+  their diffs; the panel's own ref pickers offer the same choices
+  ([#123](https://github.com/GitStudioHQ/gitstudio/issues/123)).
+- **Changelists in the Changes view.** Park files you never want to stage or
+  commit, such as a local config, in a named changelist: right-click a file
+  (or a selection, or a folder) and choose **Move to Changelist…**, or drag
+  files onto a changelist. Each changelist is its own group under Unstaged
+  (or under Changes with checkboxes). Its files are left out of Stage All,
+  Check all, Commit all and Discard All, and are staged only when you stage
+  them yourself. A changelist's menu stages, renames or deletes it; deleting
+  one puts its files back in Changes and touches no file. Changelists are kept
+  per repository and per worktree inside `.git`, never in your project
+  ([#122](https://github.com/GitStudioHQ/gitstudio/issues/122)).
+
+### Changed
+- **The staging marks in the gutter are dots, not checkboxes.** VS Code lets
+  no extension make a gutter icon clickable or show a tooltip on it, so the
+  marks only report: grey for unstaged, half amber for partly staged, green
+  for staged ([#87](https://github.com/GitStudioHQ/gitstudio/issues/87)).
+
+### Fixed
+- **A column you turn on shows when there is room.** The Commit Graph's
+  bottom-panel layout had no SHA column, so ticking SHA in the Columns menu
+  did nothing, and narrower graphs dropped Date and SHA even when they fit.
+  The commit message now gives way first; a column that truly can't fit is
+  named in the Columns menu ("SHA hidden — panel too narrow")
+  ([#124](https://github.com/GitStudioHQ/gitstudio/issues/124)).
+- **The Compare panel names commits by their short SHA.** Comparing two
+  commits used to show forty-character SHAs in the tab title, the ref
+  pickers and the summary.
+
+## [1.21.1] - 2026-10-15
+
+### Fixed
+- **Typing no longer stalls.** After each pause in typing, the staged-changes
+  gutter re-diffed the file, and the diff read the clock once per step: about
+  640,000 reads for one edit in an 800-line file. Where reading the clock is
+  slow (Linux on the hpet clocksource) that froze the editor for up to 800 ms
+  per pause; the same edit now takes about 14 ms. Typing also no longer starts
+  git processes for the gutter
+  ([#115](https://github.com/GitStudioHQ/gitstudio/issues/115)).
+- **No more "no such path in HEAD" blame errors for untracked files.** A file
+  that was never committed is no longer blamed, and logged as failing, on
+  every edit; blame tries again once it is committed or staged
+  ([#115](https://github.com/GitStudioHQ/gitstudio/issues/115)).
+
+## [1.21.0] - 2026-10-15
+
+### Added
+- **Find a file's commit in the Commit Graph.** Every commit in Show File
+  History and Show Line History has a Show in Commit Graph button, and a
+  revision opened from either has Show Commit in Graph in its title bar and
+  in the editor's GitStudio menu. The graph opens if it is closed and scrolls back to a commit older
+  than the rows it has loaded
+  ([#111](https://github.com/GitStudioHQ/gitstudio/issues/111)).
+
+### Changed
+- **Open File at Revision… is now Show File History.** Same list of the
+  file's commits, under the name that says what it is; its dialog is titled
+  "File History — <file>". The command id (`gitstudio.openFileAtRevision`)
+  is unchanged, so keybindings keep working
+  ([#111](https://github.com/GitStudioHQ/gitstudio/issues/111)).
+
+### Fixed
+- **"Reopen Editor With…" on a diff offers GitStudio Diff, not an empty
+  3-pane merge.** The 3-pane merge was listed for every file, and picking it
+  on a diff opened an empty merge window. It is now offered only where it
+  belongs, and the list has **GitStudio Diff** instead: it opens the diff you
+  picked in GitStudio's comparison, and a single file compared with HEAD
+  ([#110](https://github.com/GitStudioHQ/gitstudio/pull/110); thanks,
+  @billdwhite).
+
+## [1.20.0] - 2026-10-13
+
+### Added
+- **Choose where the comparison opens.** With
+  `gitstudio.merge.useAsDefaultDiffViewer` on, the new
+  `gitstudio.diff.comparisonIn` setting (a checkbox per place in Settings)
+  says where GitStudio's comparison replaces VS Code's diff editor: `vscode`
+  (Source Control, Explorer comparisons, Compare with Saved, the Timeline and
+  other extensions' diffs) and each of GitStudio's views: the Changes list,
+  the Commit Graph, stashes, history, blame, compare, worktrees and the push
+  review. Every place is ticked, so turning the setting on still means
+  everywhere; untick `changes`, for instance, to keep VS Code's diff editor
+  and its selective-staging menu for the Changes list. A diff opened from a
+  GitStudio view takes keyboard focus in the comparison as it would in VS
+  Code's diff editor. Pull request diffs always open in VS Code's diff
+  editor, where their review threads are.
+
+### Changed
+- **The default diff viewer reaches GitStudio's own views.** With
+  `gitstudio.merge.useAsDefaultDiffViewer` on, the Changes list, the Commit
+  Graph and stash files open in the comparison too; in 1.19.0 every diff
+  GitStudio opened kept VS Code's diff editor
+  ([#101](https://github.com/GitStudioHQ/gitstudio/issues/101),
+  [#102](https://github.com/GitStudioHQ/gitstudio/pull/102); thanks,
+  @billdwhite).
+
+### Fixed
+- **Right-click menus close when you click elsewhere, and fit the view.** In
+  the Commit Graph, the Commits view and Worktrees, a menu stayed open after a
+  click outside GitStudio, and in a short panel it ran past the bottom with no
+  way to reach its last items. It now closes on a click anywhere else, opens
+  upward when there is no room below, and scrolls when it is taller than the
+  view ([#103](https://github.com/GitStudioHQ/gitstudio/issues/103)).
+- **A diff opened from one view right after another follows the setting.**
+  Opening a file from Worktrees, then the same file from the Changes list,
+  kept VS Code's diff editor for a few seconds even where the comparison was
+  chosen.
+
 ## [1.19.0] - 2026-10-12
 
 ### Added

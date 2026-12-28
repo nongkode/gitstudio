@@ -53,6 +53,9 @@ import "./styles/app.css";
 // imported last so its correct codepoints override any legacy hand-typed one.
 import "./styles/codicons-full.css";
 import { host } from "./bridge";
+import { applyEditorFontSize } from "./editorFont";
+import { latestOnly } from "./latestOnly";
+import { DEFAULT_EDITOR_FONT_SIZE, MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE } from "../shared/editorFont";
 import { applyDarkStyle, applyTheme, followSystemTheme, resolveTheme } from "./desktopTheme";
 import { DARK_STYLES, DEFAULT_DARK_STYLE, parseDarkStyle, previewIconFor, type DarkStyle } from "../shared/darkStyle";
 import { LANGUAGES, type LanguageSetting } from "../shared/languages";
@@ -71,7 +74,9 @@ import { ReadonlyFileView } from "./readonlyFileView";
 import { renderMarkdown } from "./markdown";
 import { renderAssistant, seedAssistantGoal } from "./assistant";
 import { aiModelsCard, agentAccessCard } from "./aiSettings";
-import { openInButton, REVEAL_LABEL } from "./openIn";
+import { openInButton, openWorkingFile, REVEAL_LABEL, revealWorkingFile } from "./openIn";
+import { diffDefaults, setDiffDefaults } from "./diffDefaults";
+import type { DiffWhitespace } from "./diffDefaults";
 import { waitForGit } from "./noGit";
 import { editorsCard } from "./views/editorsCard";
 import { aiChip, openAssistantTab, registerAssistantTab, streamInto, aiEnabled } from "./aiAssist";
@@ -130,7 +135,9 @@ import { dropCommitFlow } from "./dropCommit";
 import { runManyAction } from "./multiCommit";
 import { askPullMode, pullWithChoice, pullVerdict, type PullOutcome, type PullVerdict } from "./pullFlow";
 import { resetItemLabel, resetToUpstream } from "./resetToUpstream";
+import { mergeInto, mergeIntoItemLabel } from "./mergeIntoFlow";
 import { installInTheWayAsker } from "./inTheWayAsk";
+import { installMergeSideAsker } from "./mergeSideAsk";
 import { refCheckoutRequest, refDisplay, type RowRef } from "./refMenuItems";
 import { branchName, isRemoteHead, remoteRefParts, tagName, upstreamLabel, upstreamParts } from "./branchRequests";
 import { explainRefusedCheckout } from "./optionLikeRename";
@@ -155,7 +162,13 @@ import { renderGists } from "./views/gists";
 import { renderRepositories } from "./views/repositories";
 import { renderDashboard } from "./views/dashboard";
 import { renderRebase } from "./views/rebase";
-import type { CommitDetails as CommitDetailsEl, RefMenuRequest } from "@gitstudio/webview-ui/commit-details";
+import type {
+  CommitDetails as CommitDetailsEl,
+  RefMenuRequest,
+  SelectionFileRequest,
+} from "@gitstudio/webview-ui/commit-details";
+import type { FileActionRequest } from "@gitstudio/host-bridge/commitDetailsProtocol";
+import { repoFilePath } from "../shared/repoGrouping";
 import type {
   BranchInfo,
   ChangedFile,
@@ -183,6 +196,7 @@ import type {
   FileDiff,
   GitOpState,
   CommitActionResult,
+  PushActionResult,
   RepoTabsState,
 } from "../shared/ipc";
 
@@ -211,6 +225,8 @@ function sameTargetContent(a: SectionTarget | undefined, b: SectionTarget | unde
     a?.lens === b?.lens
   );
 }
+
+type SyncAction = "fetch" | "pull" | "push" | "publish";
 
 /**
  * One repository tab's whole app — its screen (top bar, rail, view host,
@@ -251,6 +267,8 @@ class App {
   /** The "N commits selected" summary asks only once the selection settles,
    *  and only for the newest one — see showSelection. */
   private readonly selectionSummary = new SettleLatest();
+  /** The summary's files (#161), settled the same way, on their own so a slow read never holds the actions. */
+  private readonly selectionFiles = new SettleLatest();
   /** What waits for this tab to be in front again — see whenInFront. */
   private frontWaiters: Array<() => void> = [];
   /** Bumped per right-click; see openCommitMenu. */
@@ -354,6 +372,7 @@ class App {
   private stagingModelPref: "split" | "checkboxes" = "split";
   /** Fetch with --prune so branches deleted on the remote drop out — issue #23. */
   private pruneOnFetchPref = true;
+  private separateSyncButtons = false;
   /**
    * Look commit authors' pictures up on Gravatar (Settings ▸ Appearance). One
    * switch for every surface that draws an author — the flag itself lives in
@@ -451,7 +470,7 @@ class App {
   private compareOpenPath?: string;
   /** The Monaco-backed surface mounted in the current view, disposed on route
    *  change so editors + models + their document.body theme observers don't leak. */
-  private activeMonacoView?: { dispose(): void };
+  private activeMonacoView?: { layout(): void; dispose(): void };
   private syncStatus?: SyncStatus;
   private renderSyncWidget?: (s: SyncStatus | undefined) => void;
   /** The top bar's two reads — the branch pill's and the sync state's — and
@@ -586,8 +605,8 @@ class App {
    *  live Commit button over a clean tree. */
   private changesHaveWork = false;
   private syncCommitEnabled: (() => void) | undefined;
-  /** True while a fetch/pull/push is in flight — locks the sync trigger. */
-  private syncing = false;
+  /** The remote action in flight, which locks the sync controls. */
+  private syncing?: SyncAction;
   /** Theme preference: follow the OS, or pin light/dark. */
   private themeMode: ThemeMode = "system";
   /** Dock icon preference: "auto" follows the resolved theme, or pin light/dark. */
@@ -779,6 +798,7 @@ class App {
     if (typeof prefs.pruneOnFetch === "boolean") {
       this.pruneOnFetchPref = prefs.pruneOnFetch;
     }
+    this.separateSyncButtons = prefs.separateSyncButtons === true;
     if (typeof prefs.gravatar === "boolean") {
       this.gravatarPref = prefs.gravatar;
     }
@@ -843,7 +863,12 @@ class App {
     // Shared preferences may have moved while this tab was in the back.
     const wasCollapsed = this.railCollapsed;
     const wasWidth = this.railWidth;
+    const hadSeparateSyncButtons = this.separateSyncButtons;
     this.readSharedPrefs();
+    if (hadSeparateSyncButtons !== this.separateSyncButtons) {
+      this.renderSyncWidget?.(this.syncStatus);
+      this.syncAppearanceCard?.();
+    }
     if (this.railEl && (wasCollapsed !== this.railCollapsed || wasWidth !== this.railWidth)) {
       this.railEl.classList.toggle("collapsed", this.railCollapsed);
       this.railEl.style.width = this.railCollapsed ? "" : `${this.railWidth}px`;
@@ -1379,6 +1404,10 @@ class App {
         this.terminalHeight = height;
         this.persist();
       },
+      onViewResize: () => {
+        // Keep the editor in sync with the divider during a drag.
+        this.activeMonacoView?.layout();
+      },
       onCloseDetails: () => this.closeGraphDiff(),
       // One dock per tab: its Output log is this repository's commands.
       root: this.info?.root,
@@ -1432,6 +1461,7 @@ class App {
       currentView: this.currentView,
       stagingModel: this.stagingModelPref,
       pruneOnFetch: this.pruneOnFetchPref,
+      separateSyncButtons: this.separateSyncButtons,
       gravatar: this.gravatarPref,
       compareFileListW: this.compareFileListW,
       compareView: this.compareView,
@@ -2164,6 +2194,11 @@ class App {
       return;
     }
     if (gen !== this.routeGen) return;
+    // The branch list and toolbar read upstream counts through different
+    // channels: refresh the toolbar's too, but alongside the list — the rows
+    // do not need its answer, so their first paint must not wait for git.
+    void this.updateSync(0).catch(() => {});
+    if (gen !== this.routeGen) return;
     // Stashes join the ref manager: they're refs too, and this is the only
     // browsable surface they have.
     let stashes: StashInfo[] = [];
@@ -2689,6 +2724,7 @@ class App {
       if (live !== this.routeGen) return;
       await this.refreshRefs();
       locals = await gget("branches:list", undefined);
+      void this.updateSync(0).catch(() => {});
       try {
         stashes = await host.invoke("stash:list", undefined);
         stashFailed = false;
@@ -2918,6 +2954,9 @@ class App {
     return [
       { label: l10n.t("Compare with {0}", short), icon: "git-compare", onClick: () => this.compareWithRef(r.name) },
       { label: l10n.t("View in Commits"), icon: "git-commit", onClick: () => this.routeView("graph", false, { sha: r.sha }) },
+      // Into ANY local branch (#173): "pull main into a feature branch"
+      // straight from origin/main. in-the-way-reviewed: mergeIntoFlow says nothing on `cancelled`.
+      { label: mergeIntoItemLabel(r.name), icon: "git-merge", onClick: () => void this.mergeIntoFlow(r.fullName) },
       { separator: true },
       { label: l10n.t("Copy name"), icon: "copy", onClick: () => void copyText(r.name, l10n.t("Copied “{0}”.", r.name)) },
     ];
@@ -2929,6 +2968,10 @@ class App {
     return [
       { label: l10n.t("View in Commits"), icon: "git-commit", onClick: () => this.routeView("graph", false, { sha: r.sha }) },
       { label: l10n.t("Compare with {0}", r.name), icon: "git-compare", onClick: () => this.compareWithRef(r.name) },
+      // in-the-way-reviewed: mergeRefIntoCurrent says nothing on `cancelled`.
+      { label: l10n.t("Merge {0} into current", tagName(r)), icon: "git-merge", onClick: () => void this.mergeRefIntoCurrent(r.fullName) },
+      // in-the-way-reviewed: mergeIntoFlow says nothing on `cancelled`.
+      { label: mergeIntoItemLabel(tagName(r)), icon: "git-merge", onClick: () => void this.mergeIntoFlow(r.fullName) },
       { separator: true },
       { label: l10n.t("Copy name"), icon: "copy", onClick: () => void copyText(r.name, l10n.t("Copied “{0}”.", r.name)) },
       { separator: true },
@@ -2974,8 +3017,9 @@ class App {
     more.setAttribute("aria-label", l10n.t("More actions for {0}", said));
     more.setAttribute("aria-haspopup", "menu");
     more.appendChild(glyph("ellipsis"));
-    const menu = (): void => openMenu(more, this.remoteActionItems(r));
-    more.addEventListener("click", menu);
+    const menu = (anchor: HTMLElement, clientX?: number): void =>
+      openMenu(anchor, this.remoteActionItems(r), { clientX });
+    more.addEventListener("click", () => menu(more));
     actions.push(more);
 
     const row = secRow({
@@ -3013,10 +3057,7 @@ class App {
     row.classList.add("ref-row");
     row.dataset.ref = r.name;
     row.title = [said, r.subject].filter(Boolean).join("\n");
-    row.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      menu();
-    });
+    this.wireRefRowMenu(row, menu);
     return row;
   }
 
@@ -3046,8 +3087,9 @@ class App {
     more.setAttribute("aria-label", l10n.t("More actions for {0}", said));
     more.setAttribute("aria-haspopup", "menu");
     more.appendChild(glyph("ellipsis"));
-    const menu = (): void => openMenu(more, this.tagActionItems(r));
-    more.addEventListener("click", menu);
+    const menu = (anchor: HTMLElement, clientX?: number): void =>
+      openMenu(anchor, this.tagActionItems(r), { clientX });
+    more.addEventListener("click", () => menu(more));
     actions.push(more);
 
     const row = secRow({
@@ -3089,10 +3131,7 @@ class App {
     row.classList.add("ref-row");
     row.dataset.ref = r.name;
     row.title = [said, r.subject].filter(Boolean).join("\n");
-    row.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      menu();
-    });
+    this.wireRefRowMenu(row, menu);
     return row;
   }
 
@@ -3116,8 +3155,8 @@ class App {
     more.setAttribute("aria-label", l10n.t("More actions for {0}", st.ref));
     more.setAttribute("aria-haspopup", "menu");
     more.appendChild(glyph("ellipsis"));
-    const menu = (): void =>
-      openMenu(more, [
+    const menu = (anchor: HTMLElement, clientX?: number): void =>
+      openMenu(anchor, [
         { label: l10n.t("Pop — apply and remove"), icon: "git-stash-pop", onClick: () => void this.stashActLive("pop", st, more) },
         { separator: true },
         {
@@ -3126,8 +3165,8 @@ class App {
           danger: true,
           onClick: () => void this.stashActLive("drop", st, more),
         },
-      ]);
-    more.addEventListener("click", menu);
+      ], { clientX });
+    more.addEventListener("click", () => menu(more));
     actions.push(more);
 
     const row = secRow({
@@ -3142,10 +3181,7 @@ class App {
     });
     row.classList.add("ref-row", "stash-row");
     row.dataset.ref = st.ref;
-    row.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      menu();
-    });
+    this.wireRefRowMenu(row, menu);
     return row;
   }
 
@@ -3218,6 +3254,9 @@ class App {
     st: StashInfo,
     btn: HTMLElement,
   ): Promise<void> {
+    const stillHere = this.whileThisRepo();
+    const refresh = (): Promise<void> =>
+      this.currentView === "changes" ? this.repaintChanges() : this.refreshBranchesSoft();
     if (action === "drop") {
       const ok = await confirmDialog({
         title: l10n.t("Drop {0}?", st.ref),
@@ -3228,7 +3267,7 @@ class App {
         confirmLabel: l10n.t("Drop"),
         danger: true,
       });
-      if (!ok) return;
+      if (!ok || !stillHere()) return;
     }
     await this.refreshInPlace(btn, async () => {
       let fresh: StashInfo[];
@@ -3238,13 +3277,14 @@ class App {
         toast(l10n.t("Couldn't re-read the stash list — nothing was changed."), "error");
         return;
       }
+      if (!stillHere()) return;
       const still = fresh.find((x) => x.ref === st.ref);
       if (!still || (st.sha && still.sha && still.sha !== st.sha)) {
         toast(
           l10n.t("{0} is not the stash it was — the list changed underneath. Refreshed instead.", st.ref),
           "info",
         );
-        await this.refreshBranchesSoft();
+        await refresh();
         return;
       }
       // By SHA, not st.ref: the check above holds only until the request
@@ -3256,6 +3296,11 @@ class App {
         action === "apply" ? "stash:apply" : action === "pop" ? "stash:pop" : "stash:drop",
         st.sha || st.ref,
       );
+      // git has run by now, so what happened is said even if the user moved
+      // to another repository meanwhile — a pop that stopped on conflicts in
+      // repo A must not pass in silence. Only the repaint (and a drop's Undo,
+      // which belongs to A's history) is for the repository still in front.
+      const moved = !stillHere();
       // Uncommitted changes in the stash's way were asked about (Stash &
       // Retry or Cancel — bridge.ts), and the user cancelled: nothing ran.
       if (r.cancelled) return;
@@ -3269,6 +3314,7 @@ class App {
                 : l10n.t("Couldn't drop {0}.", st.ref)),
           r.expected ? "info" : "error",
         );
+        if (!moved && this.currentView === "changes") await refresh();
         return;
       }
       // A drop removes a ref; the commit behind it is untouched, so this is
@@ -3276,7 +3322,7 @@ class App {
       // reverse. Pop and apply are not offered an undo: they have already put
       // the changes into the working tree, and taking them back out is a
       // different and much less safe operation than it looks.
-      if (action === "drop" && st.sha) {
+      if (action === "drop" && st.sha && !moved) {
         const sha = st.sha;
         didUndoable(l10n.t("Dropped {0}.", st.ref), {
           label: l10n.t("Put the stash back"),
@@ -3302,7 +3348,7 @@ class App {
           "success",
         );
       }
-      await this.refreshBranchesSoft();
+      if (!moved) await refresh();
     });
   }
 
@@ -3521,8 +3567,8 @@ class App {
     more.setAttribute("aria-label", l10n.t("More actions for {0}", shown));
     more.setAttribute("aria-haspopup", "menu");
     more.appendChild(glyph("ellipsis"));
-    const menu = (): void =>
-      openMenu(more, [
+    const menu = (anchor: HTMLElement, clientX?: number): void =>
+      openMenu(anchor, [
         { label: l10n.t("Copy path"), icon: "copy", onClick: () => void copyText(shown, l10n.t("Copied the path.")) },
         { separator: true },
         {
@@ -3539,8 +3585,8 @@ class App {
               : undefined,
           onClick: () => void this.removeWorktreeLive(w),
         },
-      ]);
-    more.addEventListener("click", menu);
+      ], { clientX });
+    more.addEventListener("click", () => menu(more));
     actions.push(more);
 
     const pills: HTMLElement[] = [];
@@ -3620,10 +3666,7 @@ class App {
     row.classList.add("ref-row", "worktree-row");
     row.dataset.ref = w.path;
     row.title = shown;
-    row.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      menu();
-    });
+    this.wireRefRowMenu(row, menu);
     return row;
   }
 
@@ -3734,6 +3777,7 @@ class App {
         return;
       }
       bust("branches");
+      bust("sync:status");
       await this.refreshBranchesSoft();
       toast(l10n.t("Fetched from every remote."), "success");
     });
@@ -4062,8 +4106,18 @@ class App {
       time: b.date ? relTime(b.date) : "",
       timeTitle: b.date ? absTime(b.date) : undefined,
       actions,
-      // The row is a PLACE now, not a modal: it routes to the branch's own page.
-      onOpen: () => this.routeView("refdetail", false, { ref: b.name, id: "head" }),
+      onOpen: (event) => {
+        // ⌘-click on macOS, Ctrl-click elsewhere — the platform's own
+        // "do the primary thing" modifier, as ⌘/Ctrl+Enter is for keys.
+        // (metaKey alone was the Windows/Super key off the Mac, which most
+        // Linux window managers swallow.)
+        const mod = navigator.platform.toLowerCase().includes("mac") ? event?.metaKey : event?.ctrlKey;
+        if (mod) {
+          if (!b.current) void this.checkoutRef(b.fullName);
+          return;
+        }
+        this.routeView("refdetail", false, { ref: b.name, id: "head" });
+      },
       // What the row says out loud, rather than "Inspect branch main".
       ariaLabel: [
         bn,
@@ -4080,6 +4134,7 @@ class App {
         .join(", "),
     });
     row.classList.add("branch-row");
+    row.classList.toggle("is-current", b.current);
     row.dataset.ref = b.name;
     row.title = [
       bn,
@@ -4093,18 +4148,28 @@ class App {
     ]
       .filter(Boolean)
       .join("\n");
-    // Right-click MIRRORS the menu — a shortcut, never a verb's only door.
+    this.wireRefRowMenu(row, (anchor, clientX) => this.openBranchActions(b, anchor, clientX));
+    return row;
+  }
+
+  private wireRefRowMenu(row: HTMLElement, open: (anchor: HTMLElement, clientX: number) => void): void {
     row.addEventListener("contextmenu", (e) => {
       e.preventDefault();
-      this.openBranchActions(b, moreBtn);
+      open(row, e.clientX);
     });
-    return row;
+    row.addEventListener(
+      "click",
+      () => {
+        if (row.getAttribute("aria-expanded") === "true") closeMenu();
+      },
+      true,
+    );
   }
 
   /** The per-branch action menu: merge / rebase / rename / set-upstream / tag /
    *  delete-remote — the depth that makes Branches a real manager, not a list. */
-  private openBranchActions(b: BranchInfo, anchor: HTMLElement): void {
-    openMenu(anchor, this.branchActionItems(b, anchor));
+  private openBranchActions(b: BranchInfo, anchor: HTMLElement, clientX?: number): void {
+    openMenu(anchor, this.branchActionItems(b, anchor), { clientX });
   }
 
   /**
@@ -4211,6 +4276,17 @@ class App {
         // By FULL name, and recorded as "Merge branch '<bn>'" (BranchOps).
         onClick: () => void run(l10n.t("merge {0}", bn), host.invoke("branch:merge", { fullName: b.fullName })),
       });
+    }
+    // Into ANY local branch (#173) — the current one too, as what is merged:
+    // "Merge main into…" a feature branch, or into an environment's branch,
+    // without switching to it first.
+    items.push({
+      label: mergeIntoItemLabel(bn),
+      icon: "git-merge",
+      // in-the-way-reviewed: mergeIntoFlow says nothing on `cancelled`.
+      onClick: () => void this.mergeIntoFlow(b.fullName),
+    });
+    if (!b.current) {
       items.push({
         label: l10n.t("Rebase current onto {0}…", bn),
         icon: "git-pull-request",
@@ -4236,8 +4312,8 @@ class App {
             await run(l10n.t("rebase onto {0}", bn), host.invoke("branch:rebase", { fullName: b.fullName }));
           })(),
       });
-      items.push({ separator: true });
     }
+    items.push({ separator: true });
     items.push({
       label: l10n.t("Copy branch name"),
       icon: "copy",
@@ -4577,6 +4653,111 @@ class App {
     return cur ? branchName(cur) : undefined;
   }
 
+  /**
+   * "Merge <ref> into <current>" from a graph chip's menu (issue #141): a
+   * local branch, a remote branch or a tag. Asked first — a right-click is
+   * easy to mis-aim — then through main's merge door (branch:merge), which
+   * says what is in the way with Stash & Retry and records git's own message
+   * ("Merge branch 'x' into y", "Merge tag 'v1'").
+   */
+  private async mergeRefIntoCurrent(fullName: string): Promise<void> {
+    const name = refDisplay(fullName);
+    const current = this.currentBranchName();
+    const ok = await confirmDialog({
+      title: current ? l10n.t("Merge {0} into {1}?", name, current) : l10n.t("Merge {0} into the current branch?", name),
+      message: l10n.t("Bring {0} in and record a merge commit. Your commits keep their shas and their place in history.", name),
+      confirmLabel: l10n.t("Merge"),
+    });
+    if (!ok) return;
+    const label = l10n.t("merge {0}", name);
+    try {
+      // in-the-way-reviewed: a cancelled Stash & Retry ran nothing and says nothing.
+      const r = await host.invoke("branch:merge", { fullName });
+      // A merge that stopped on conflicts, or work still in the way, is the
+      // user's state — said in the neutral tone, as the Branches menu does.
+      if (r.cancelled) {
+        // nothing ran
+      } else if (!r.ok) toast(cleanErr(r.message) || l10n.t("Couldn't {0}.", label), r.expected ? "info" : "error");
+      else toast(l10n.t("{0} ✓", label), "success");
+    } catch (e) {
+      toast(cleanErr(e) || l10n.t("Couldn't {0}.", label), "error");
+    }
+    bust();
+    await this.refreshAfterBranchChange();
+    if (this.graph && this.currentView === "graph") await this.graph.reload();
+  }
+
+  /**
+   * "Merge <ref> into…" (#173) — from a branch's, a remote branch's or a
+   * tag's ⋯ menu, or a graph chip's: merge it into ANY local branch. The
+   * steps are mergeIntoFlow.ts's; this is where they meet the screen — the
+   * picker, the confirm, the doors, and what is said after.
+   */
+  private async mergeIntoFlow(source: string): Promise<void> {
+    const root = this.currentRepo?.root;
+    if (!root) return;
+    closeMenu();
+    const stillHere = this.whileThisRepo();
+    const out = await mergeInto(source, {
+      refs: this.refs,
+      choose: (q) => promptChoice({ ...q, holdWhile: stillHere }),
+      plan: (src, target) => host.invoke("branch:mergeIntoPlan", { source: src, target }),
+      ask: (q) => confirmDialog({ ...q, holdWhile: stillHere }),
+      fastForward: (p) => host.invoke("branch:mergeInto", { root, source: p.source, target: p.target, from: p.from, to: p.to }),
+      checkout: (fullName) => this.checkoutRef(fullName),
+      // in-the-way-reviewed: mergeInto (mergeIntoFlow.ts) reads `cancelled`
+      // and says nothing on it.
+      merge: (fullName) => host.invoke("branch:merge", { fullName }),
+      stillHere,
+    });
+    switch (out.kind) {
+      case "cancelled":
+        break;
+      case "current":
+        // The ordinary merge: its own question, its own door.
+        await this.mergeRefIntoCurrent(out.source);
+        return;
+      case "said":
+        toast(cleanErr(out.message) || out.message, out.tone);
+        break;
+      case "fastForwarded": {
+        const { plan } = out;
+        didUndoable(out.message, {
+          label: l10n.t("Put {0} back", plan.targetName),
+          undo: async () => {
+            const back = await host.invoke("branch:mergeIntoUndo", { root, fullName: plan.target, was: plan.from, now: plan.to });
+            if (!back.ok) {
+              const why = back.message ?? l10n.t("Couldn't put {0} back.", plan.targetName);
+              return back.expected ? { info: why } : why;
+            }
+            bust();
+            return undefined;
+          },
+          after: () => this.refreshAfterBranchChange(),
+        });
+        break;
+      }
+      case "merged": {
+        const back = out.back;
+        toast(
+          out.message,
+          "success",
+          undefined,
+          back
+            ? {
+                label: l10n.t("Switch back to '{0}'", back.name),
+                onClick: () => void this.checkoutRef(back.fullName),
+              }
+            : undefined,
+        );
+        break;
+      }
+    }
+    bust();
+    await this.refreshAfterBranchChange();
+    if (this.graph && this.currentView === "graph") await this.graph.reload();
+  }
+
   /** Whatever was showing the branch state, redrawn. Shared by every branch
    *  mutation so they cannot drift into refreshing different things. */
   private async refreshAfterBranchChange(): Promise<void> {
@@ -4895,13 +5076,14 @@ class App {
    * `git checkout heads/release` detached HEAD here too. The request is built
    * by refCheckoutRequest, the one builder every door uses.
    */
-  private async checkoutRef(fullName: string, btn?: HTMLElement): Promise<void> {
+  /** True when it checked `fullName` out — "Merge into…" goes on to merge there (#173). */
+  private async checkoutRef(fullName: string, btn?: HTMLElement): Promise<boolean> {
     const ref = refDisplay(fullName);
     // Checking out is the slowest thing this list does — it rewrites the working
     // tree — and it used to show nothing at all while it ran, so the row looked
     // like it had ignored the click.
     const b = btn as HTMLButtonElement | undefined;
-    if (b?.disabled) return;
+    if (b?.disabled) return false;
     const label = b?.textContent ?? "";
     if (b) {
       b.disabled = true;
@@ -4920,12 +5102,12 @@ class App {
     } catch (e) {
       restore();
       toast(cleanErr(e) || l10n.t("Couldn't check out."), "error");
-      return;
+      return false;
     }
     restore();
     // Uncommitted changes in the switch's way were asked about (Stash & Retry
     // or Cancel — bridge.ts), and the user cancelled: nothing ran.
-    if (result?.cancelled) return;
+    if (result?.cancelled) return false;
     // On failure HEAD didn't move — surface the reason and DON'T refresh as if
     // it succeeded (which made the UI look like the branch was checked out
     // when it wasn't). A refusal that is the user's state (`expected`) is said
@@ -4937,9 +5119,9 @@ class App {
     // the click simply did nothing.
     if (!result?.ok) {
       // A branch named like an option: say why, and offer the rename.
-      if (explainRefusedCheckout(result, () => this.refreshAfterBranchChange())) return;
+      if (explainRefusedCheckout(result, () => this.refreshAfterBranchChange())) return false;
       toast(result?.message || l10n.t("Couldn't check out."), result?.expected ? "info" : "error");
-      return;
+      return false;
     }
     toast(l10n.t("Checked out {0}.", ref), "success");
     bust(); // checkout moves HEAD: refs/branches/status/graph/tree all change
@@ -4947,6 +5129,7 @@ class App {
     if (this.currentView === "branches") {
       void this.showBranchesView();
     }
+    return true;
   }
 
   // ── Compare view (base…head, GitHub-style: commits | files master/detail) ────
@@ -5583,6 +5766,7 @@ class App {
     scroll.append(
       this.settingsAppearanceCard(),
       this.settingsAccountCard(),
+      this.settingsEditorCard(),
       this.settingsRepositoriesCard(),
       editorsCard(),
       mergeSettingsCard(),
@@ -5723,6 +5907,17 @@ class App {
     picRow.append(picBox, picText);
     picBox.addEventListener("change", () => this.setGravatarPref(picBox.checked));
 
+    const syncRow = el("label", "settings-check");
+    const syncBox = document.createElement("input");
+    syncBox.type = "checkbox";
+    syncBox.checked = this.separateSyncButtons;
+    syncRow.append(syncBox, span(l10n.t("Show separate Fetch, Pull, Push, and Publish buttons")));
+    syncBox.addEventListener("change", () => {
+      this.separateSyncButtons = syncBox.checked;
+      this.persist();
+      this.renderSyncWidget?.(this.syncStatus);
+    });
+
     // Let a theme change from anywhere else — ⌘K, the menu, an OS flip — bring
     // these controls up to date without rebuilding the page around them.
     this.syncAppearanceCard = (): void => {
@@ -5749,6 +5944,7 @@ class App {
       }
       syncLogoPreview();
       picBox.checked = this.gravatarPref;
+      syncBox.checked = this.separateSyncButtons;
     };
     // The preview trails the segment so the card's two segmented controls keep
     // one left edge. What made it read as a fourth segment was its BORDER —
@@ -5756,7 +5952,7 @@ class App {
     // so it lost the border, gained a plinth, and stands off by --sp-4.
     logoRow.append(logoSeg, preview);
 
-    body.append(sub, seg, styleLabel, styleSub, styleRow, logoLabel, logoSub, logoRow, picRow, ...this.settingsLanguageField());
+    body.append(sub, seg, styleLabel, styleSub, styleRow, logoLabel, logoSub, logoRow, picRow, syncRow, ...this.settingsLanguageField());
     return card;
   }
 
@@ -5847,6 +6043,132 @@ class App {
     markSegment(seg, label);
     body.append(label, sub, seg);
     return card;
+  }
+
+  private settingsEditorCard(): HTMLElement {
+    const { card, body } = settingsCard(l10n.t("Code and comparisons"), "code");
+    const label = el("label", "settings-field-label");
+    label.textContent = l10n.t("Editor font size (px)");
+    const input = document.createElement("input");
+    input.type = "number";
+    input.dataset.editorFontSize = "";
+    input.required = true;
+    input.min = String(MIN_EDITOR_FONT_SIZE);
+    input.max = String(MAX_EDITOR_FONT_SIZE);
+    input.step = "0.5";
+    input.value = String(DEFAULT_EDITOR_FONT_SIZE);
+    input.disabled = true;
+    label.appendChild(input);
+    const sub = el("div", "settings-sub");
+    sub.textContent = l10n.t("Applies immediately to code, comparisons, commit changes, and merge editors.");
+    const reset = document.createElement("button");
+    reset.className = "mini-btn";
+    reset.textContent = l10n.t("Reset");
+    reset.disabled = true;
+    // The size main last confirmed: what a cleared box or a failed save goes back to.
+    let saved = DEFAULT_EDITOR_FONT_SIZE;
+    const apply = (v: AppSettingsView): void => {
+      saved = v.editorFontSize;
+      // Settings DOM is kept per repository tab, so update parked cards too;
+      // otherwise an edit there would be based on an outdated value.
+      for (const cardInput of document.querySelectorAll<HTMLInputElement>("input[data-editor-font-size]")) {
+        cardInput.value = String(v.editorFontSize);
+      }
+      applyEditorFontSize(v.editorFontSize);
+      input.disabled = reset.disabled = false;
+    };
+    const send = latestOnly((size: number) => shellHost.invoke("settings:update", { editorFontSize: size }));
+    const save = (size: number): void => {
+      // The box stays enabled while this saves: disabling a focused input
+      // drops its focus, so the next arrow-key step went to the page instead.
+      // Saves go out in order and only the newest answer lands (latestOnly).
+      applyEditorFontSize(size);
+      void send(size).then((r) => {
+        if (!r) return; // a newer save overtook this one
+        if ("value" in r) {
+          apply(r.value);
+          return;
+        }
+        input.value = String(saved);
+        applyEditorFontSize(saved);
+        toast(cleanErr(r.error) || l10n.t("Couldn't save the setting."), "error");
+      });
+    };
+    input.addEventListener("change", () => {
+      if (!input.value) {
+        input.value = String(saved); // cleared: show the size still in use
+        return;
+      }
+      if (!input.reportValidity()) return;
+      save(input.valueAsNumber);
+    });
+    reset.addEventListener("click", () => save(DEFAULT_EDITOR_FONT_SIZE));
+    void shellHost.invoke("settings:get", undefined).then(apply).catch((e) => {
+      toast(cleanErr(e) || l10n.t("Couldn't load the setting."), "error");
+    });
+    body.append(label, sub, reset, ...this.diffDefaultsFields());
+    return card;
+  }
+
+  /**
+   * Where every comparison starts (#146): whitespace, and changed words or
+   * whole lines. The extension's `gitstudio.diff.whitespace` / `.highlight`,
+   * with the labels of the comparison toolbars they preset.
+   */
+  private diffDefaultsFields(): HTMLElement[] {
+    const field = <T,>(
+      title: string,
+      note: HTMLElement,
+      modes: Array<{ value: T; label: string }>,
+      current: () => T,
+      choose: (value: T) => void,
+    ): HTMLElement[] => {
+      const label = el("div", "settings-field-label");
+      label.textContent = title;
+      const seg = el("div", "settings-seg");
+      const btns: HTMLElement[] = [];
+      for (const m of modes) {
+        const b = el("button", "settings-seg-btn" + (current() === m.value ? " active" : ""));
+        b.dataset.diffDefault = String(m.value);
+        b.append(span(m.label));
+        b.addEventListener("click", () => {
+          choose(m.value);
+          btns.forEach((x) => x.classList.toggle("active", x === b));
+        });
+        btns.push(b);
+        seg.appendChild(b);
+      }
+      markSegment(seg, label);
+      return [label, note, seg];
+    };
+    const sub = el("div", "settings-sub");
+    sub.textContent = l10n.t(
+      "Applies right away to every comparison in the app. The whitespace button in Changes still flips it for the file on screen.",
+    );
+    const hlSub = el("div", "settings-sub");
+    hlSub.textContent = l10n.t("Mark the changed words inside a line, or only the lines that changed.");
+    return [
+      ...field<DiffWhitespace>(
+        l10n.t("Whitespace handling"),
+        sub,
+        [
+          { value: "none", label: l10n.t("Do not ignore") },
+          { value: "trailing", label: l10n.t("Trim whitespaces") },
+        ],
+        () => diffDefaults().whitespace,
+        (whitespace) => setDiffDefaults({ whitespace }),
+      ),
+      ...field<boolean>(
+        l10n.t("Highlight granularity"),
+        hlSub,
+        [
+          { value: true, label: l10n.t("Highlight words") },
+          { value: false, label: l10n.t("Highlight lines") },
+        ],
+        () => diffDefaults().showInner,
+        (showInner) => setDiffDefaults({ showInner }),
+      ),
+    ];
   }
 
   private settingsRepositoriesCard(): HTMLElement {
@@ -7176,8 +7498,9 @@ class App {
     // unlabelled glyph sitting between two text buttons. Label it. Its glyph
     // is codicon's stash one — every stash control here and in the extension
     // wears it (it was an archive box, which says "archive", not "stash").
-    const stashBtn = el("button", "mini-btn") as HTMLButtonElement;
+    const stashBtn = el("button", "mini-btn dc-stash") as HTMLButtonElement;
     stashBtn.append(glyph("git-stash"), span(l10n.t("Stash")));
+    stashBtn.disabled = true;
     // What the button will actually do, captured when its label is written.
     //
     // The label used to be computed from `selectionPaths()` at toolbar-build
@@ -7188,18 +7511,25 @@ class App {
     // whole working tree. A control must do what it says, even when the state
     // underneath it has moved.
     let stashScope: string[] = [];
+    // Whether the working tree has been read for this render. Until it has —
+    // and when the read fails — the button is disabled for want of an answer,
+    // not because the tree is clean, so it must not say "Working tree clean".
+    let treeRead = false;
     const syncStashBtn = (): void => {
       stashScope = this.selectionPaths();
       const n = stashScope.length;
-      const label =
-        n === 0
+      const label = !treeRead
+        ? l10n.t("Stash")
+        : stashBtn.disabled
+        ? l10n.t("Working tree clean")
+        : n === 0
           ? l10n.t("Stash all changes…")
           : n === 1
             ? l10n.t("Stash 1 selected file…")
             : l10n.t("Stash {0} selected files…", n);
       stashBtn.title = label;
-      stashBtn.setAttribute("aria-label", label);
-      stashBtn.classList.toggle("is-on", n > 0);
+      stashBtn.setAttribute("aria-label", stashBtn.disabled ? l10n.t("Stash") : label);
+      stashBtn.classList.toggle("is-on", !stashBtn.disabled && n > 0);
     };
     this.syncStashButton = syncStashBtn;
     syncStashBtn();
@@ -7210,7 +7540,15 @@ class App {
       void this.stashPaths(stashScope).then(() => this.clearSelection(lists, selBar));
     });
 
-    toolbar.append(tTitle, tSpacer, modelBtn, reviewBtn, createPrBtn, stageLinesBtn, wsBtn, stashBtn, stageAllBtn, refreshBtn);
+    const popStashBtn = el("button", "mini-btn dc-stash-pop") as HTMLButtonElement;
+    popStashBtn.append(glyph("git-stash-pop"), span(l10n.t("Pop stash")));
+    popStashBtn.disabled = true;
+    popStashBtn.title = l10n.t("Pop — apply and remove");
+    let latestStash: StashInfo | undefined;
+    popStashBtn.addEventListener("click", () => {
+      if (latestStash) void this.stashActLive("pop", latestStash, popStashBtn);
+    });
+    toolbar.append(tTitle, tSpacer, modelBtn, reviewBtn, createPrBtn, stageLinesBtn, wsBtn, stashBtn, popStashBtn, stageAllBtn, refreshBtn);
 
     const body = el("div", "dc-body");
     const lists = el("div", "dc-lists");
@@ -7326,6 +7664,17 @@ class App {
     // and could have been true about a textarea the user has since left.
     const composerHadFocus = document.activeElement?.classList.contains("dc-message") === true;
     this.viewHost.replaceChildren(wrap);
+    const stillHere = this.whileThisRepo();
+    void host.invoke("stash:list", undefined).then(([stash]) => {
+      if (!stillHere() || !wrap.isConnected) return;
+      latestStash = stash;
+      popStashBtn.disabled = !stash;
+      popStashBtn.title = stash
+        ? l10n.t("Pop {0} — apply and remove", stash.message || stash.ref)
+        : l10n.t("No stashes");
+    }).catch(() => {
+      popStashBtn.title = l10n.t("Couldn't re-read the stash list — nothing was changed.");
+    });
     if (composerHadFocus) {
       textarea.focus({ preventScroll: true });
       const caret = this.composerDraft.caret;
@@ -7349,6 +7698,10 @@ class App {
       diffPanel.showEmpty(l10n.t("Select a file to view its diff."));
     }
     this.activeMonacoView = diffPanel;
+    // The toggle says what the panel does: Settings sets where comparisons
+    // start, and a kept panel remembers what it was flipped to.
+    whitespaceIgnored = diffPanel.whitespace === "trailing";
+    syncWs();
 
     // Paint from what we already know, and only rebuild if the tree ACTUALLY
     // moved. Before this, the file list was a 6-row skeleton on every entry and
@@ -7638,6 +7991,8 @@ class App {
     // What the composer's enable rule needs to know: is there anything here to
     // commit at all. Set on every render, before the empty-tree early return.
     this.changesHaveWork = files.length > 0;
+    treeRead = true;
+    stashBtn.disabled = !this.changesHaveWork;
     this.syncCommitEnabled?.();
     // Rebuilt with the rows below, so a shift-range always covers what is on
     // screen rather than what was there before the last stage.
@@ -8833,7 +9188,9 @@ class App {
             l10n.t("Committed, not pushed. {0}", p.message ?? "").trim(),
             "info",
             undefined,
-            p.pullFirst ? { label: l10n.t("Pull"), onClick: () => void this.doSync("pull") } : undefined,
+            p.pullFirst
+              ? { label: l10n.t("Pull"), onClick: () => void this.doSync("pull") }
+              : this.detachedPushAction(p),
           );
         } else if (!p.ok) {
           toast(l10n.t("Committed, but push failed: {0}", p.message ?? l10n.t("unknown error")), "error");
@@ -9073,6 +9430,10 @@ class App {
           current: kind === "currentHead",
           fullName,
         }),
+      // The chip menu's "Merge <ref> into <current>" (issue #141).
+      onMergeRef: (fullName) => void this.mergeRefIntoCurrent(fullName),
+      // The chip menu's "Merge <ref> into…" (issue #173).
+      onMergeRefInto: (fullName) => void this.mergeIntoFlow(fullName),
       // Show the pane again WITHOUT re-selecting: selectCommit() would call
       // closeGraphDiff() and dispose a diff the user still has open.
       onShowDetails: () => this.setGraphDetailsVisible(true),
@@ -9096,26 +9457,52 @@ class App {
 
   private buildSyncWidget(): HTMLElement {
     const wrap = el("div", "topbar-sync");
-    const main = el("button", "sync-main");
-    const caret = el("button", "sync-caret");
+    const main = el("button", "sync-main") as HTMLButtonElement;
+    const caret = el("button", "sync-caret") as HTMLButtonElement;
     caret.title = l10n.t("Sync options");
     caret.setAttribute("aria-label", l10n.t("Sync options"));
     caret.appendChild(glyph("chevron-down"));
     caret.addEventListener("click", () => this.openSyncMenu(caret));
-    wrap.append(main, caret);
+    const buttons = {
+      publish: el("button", "sync-main") as HTMLButtonElement,
+      fetch: el("button", "sync-main") as HTMLButtonElement,
+      pull: el("button", "sync-main") as HTMLButtonElement,
+      push: el("button", "sync-main") as HTMLButtonElement,
+    };
 
     this.renderSyncWidget = (s: SyncStatus | undefined): void => {
-      main.replaceChildren();
-      (main as HTMLButtonElement).disabled = false; // clears doSync's in-flight state
-      if (!s || !s.branch) {
-        wrap.style.display = "none";
-        return;
-      }
-      wrap.style.display = "";
-      const set = (icon: string, label: string, title: string, fn: () => void): void => {
-        main.append(glyph(icon), span(label));
-        main.title = title;
-        main.onclick = fn;
+      const expanded = this.separateSyncButtons;
+      const busy = this.syncing;
+      wrap.style.display = expanded || s?.branch ? "" : "none";
+      wrap.classList.toggle("sync-expanded", expanded);
+      wrap.classList.toggle("busy", !!busy);
+      caret.disabled = !!busy;
+      const set = (icon: string, label: string, title: string, action: SyncAction, enabled = true, count = 0): void => {
+        const button = expanded ? buttons[action] : main;
+        const running = !!busy && (!expanded || busy === action);
+        if (running) {
+          const progress = {
+            fetch: l10n.t("Fetching…"),
+            pull: l10n.t("Pulling…"),
+            publish: l10n.t("Publishing…"),
+            push: l10n.t("Pushing…"),
+          }[busy];
+          icon = "sync";
+          title = progress;
+          if (!expanded) label = progress;
+        }
+        const image = glyph(icon);
+        image.classList.toggle("spin", running);
+        button.replaceChildren(image, span(label, "sync-label"));
+        if (expanded && count > 0) {
+          const countLabel = span(String(count), "sync-count");
+          countLabel.setAttribute("aria-hidden", "true");
+          button.append(countLabel);
+        }
+        button.title = title;
+        button.setAttribute("aria-label", label);
+        button.disabled = !!busy || !enabled;
+        button.onclick = () => void this.doSync(action);
       };
       // Every one of these acts on the repository OPEN on this machine — which,
       // while you are reading someone else's repository on the browse page, is
@@ -9123,28 +9510,39 @@ class App {
       // named neither, so the one live write control in the chrome was silently
       // aimed at a repository nothing else on screen mentioned. Name it.
       const where = this.currentRepo?.name ?? l10n.t("this repository");
-      if (s.noUpstream) {
-        set("cloud", l10n.t("Publish"), l10n.t("Publish this branch of {0} to its remote", where), () => void this.doSync("publish"));
-        wrap.classList.add("has-action");
-      } else if (s.behind > 0) {
-        set(
-          "arrow-down",
-          l10n.t("Pull {0}", s.behind),
-          l10n.t("Pull {0} into {1} from {2}", plural(s.behind, "commit"), where, String(s.upstream)),
-          () => void this.doSync("pull"),
-        );
-        wrap.classList.add("has-action");
-      } else if (s.ahead > 0) {
-        set(
-          "arrow-up",
-          l10n.t("Push {0}", s.ahead),
-          l10n.t("Push {0} from {1} to {2}", plural(s.ahead, "commit"), where, String(s.upstream)),
-          () => void this.doSync("push"),
-        );
-        wrap.classList.add("has-action");
-      } else {
-        set("sync", l10n.t("Fetch"), l10n.t("{0} is up to date with {1} — fetch for updates", where, String(s.upstream)), () => void this.doSync("fetch"));
+      const publishTitle = l10n.t("Publish this branch of {0} to its remote", where);
+      const pullLabel = s?.behind ? l10n.t("Pull {0}", s.behind) : l10n.t("Pull");
+      const pushLabel = s?.ahead ? l10n.t("Push {0}", s.ahead) : l10n.t("Push");
+      const pullTitle = s?.behind
+        ? l10n.t("Pull {0} into {1} from {2}", plural(s.behind, "commit"), where, String(s.upstream))
+        : l10n.t("Pull into {0}", where);
+      const pushTitle = s?.ahead
+        ? l10n.t("Push {0} from {1} to {2}", plural(s.ahead, "commit"), where, String(s.upstream))
+        : l10n.t("Push this branch of {0} to its remote", where);
+      if (expanded) {
         wrap.classList.remove("has-action");
+        set("cloud", l10n.t("Publish"), publishTitle, "publish", !!s?.branch && s.noUpstream);
+        set("sync", l10n.t("Fetch"), l10n.t("Fetch updates for {0}", where), "fetch", !!s);
+        set("arrow-down", pullLabel, pullTitle, "pull", !!s?.branch && !s.noUpstream, s?.behind);
+        // The push destination can differ from the upstream used to calculate ahead.
+        const canPush = !!s?.branch && !s.noUpstream;
+        set("arrow-up", pushLabel, pushTitle, "push", canPush, s?.ahead);
+        if (wrap.firstElementChild !== buttons.fetch) {
+          wrap.replaceChildren(buttons.fetch, buttons.pull, buttons.push, buttons.publish);
+        }
+        return;
+      }
+      if (wrap.firstElementChild !== main) wrap.replaceChildren(main, caret);
+      if (!s?.branch) return;
+      wrap.classList.toggle("has-action", s.noUpstream || s.behind > 0 || s.ahead > 0);
+      if (s.noUpstream) {
+        set("cloud", l10n.t("Publish"), publishTitle, "publish");
+      } else if (s.behind > 0) {
+        set("arrow-down", pullLabel, pullTitle, "pull");
+      } else if (s.ahead > 0) {
+        set("arrow-up", pushLabel, pushTitle, "push");
+      } else {
+        set("sync", l10n.t("Fetch"), l10n.t("{0} is up to date with {1} — fetch for updates", where, String(s.upstream)), "fetch");
       }
     };
     this.renderSyncWidget(this.syncStatus);
@@ -9160,7 +9558,7 @@ class App {
     return chip;
   }
 
-  private async updateSync(): Promise<void> {
+  private async updateSync(ttl = 4000): Promise<void> {
     // The operation chip and badge ride along: every path that refreshes the
     // branch's sync state is a path that can have started or ended one.
     void host
@@ -9176,7 +9574,7 @@ class App {
     // The same rule as the pill's (topbarRead.ts): an older answer never
     // paints over a newer one.
     const ticket = this.syncRead.ask();
-    const status = await gget("sync:status", undefined, 4000);
+    const status = await gget("sync:status", undefined, ttl);
     if (!this.syncRead.land(ticket)) return;
     this.syncStatus = status;
     this.renderSyncWidget?.(this.syncStatus);
@@ -9253,28 +9651,10 @@ class App {
     this.routeView("changes", true);
   }
 
-  private async doSync(action: "fetch" | "pull" | "push" | "publish"): Promise<void> {
-    if (this.syncing) return; // lock the trigger against double-invocation
-    this.syncing = true;
-    // This TAB's widget: a document query answers for whichever tab is in front.
-    const widget = (this.screenEl ?? document).querySelector(".topbar-sync");
-    widget?.classList.add("busy");
-    // Live in-flight state: the widget shows WHAT it's doing with a spinning
-    // icon ("Pulling… / Pushing…"), not just a dimmed button.
-    const main = widget?.querySelector<HTMLButtonElement>(".sync-main");
-    if (main) {
-      const verbing =
-        action === "fetch"
-          ? l10n.t("Fetching…")
-          : action === "pull"
-            ? l10n.t("Pulling…")
-            : action === "publish"
-              ? l10n.t("Publishing…")
-              : l10n.t("Pushing…");
-      main.replaceChildren(glyph("sync"), span(verbing));
-      main.querySelector(".glyph")?.classList.add("spin");
-      main.disabled = true;
-    }
+  private async doSync(action: SyncAction): Promise<void> {
+    if (this.syncing) return;
+    this.syncing = action;
+    this.renderSyncWidget?.(this.syncStatus);
     try {
       // Pull goes through the shared flow: a diverged branch comes back as a
       // question (merge / rebase / cancel), never as git's config advice — and
@@ -9282,13 +9662,22 @@ class App {
       if (action === "pull") {
         const out = await this.pullAsking();
         const v = pullVerdict(out, l10n.t("Pull failed."));
+        // A branch that tracks nothing: nothing ran, and the way on is to
+        // publish it — the same Publish the top bar offers such a branch.
+        if (v.kind === "failed" && out.result.noUpstream) {
+          toast(v.message, v.tone, undefined, {
+            label: l10n.t("Publish branch"),
+            onClick: () => void this.doSync("publish"),
+          });
+          return;
+        }
         if (v.kind !== "pulled") {
           await this.settleUnpulled(v);
           return;
         }
         toast(v.message, "success");
       } else {
-        const r: CommitActionResult =
+        const r: PushActionResult =
           action === "fetch"
             ? await host.invoke("sync:fetch", { prune: this.pruneOnFetchPref })
             : action === "push"
@@ -9301,7 +9690,10 @@ class App {
               : action === "publish"
                 ? l10n.t("Publish failed.")
                 : l10n.t("Push failed.");
-          toast(r.message ?? failMsg, r.expected ? "info" : "error");
+          // A push refused because HEAD is detached: the way on is a branch
+          // here, and the New branch dialog already knows how to make one from
+          // a detached HEAD.
+          toast(r.message ?? failMsg, r.expected ? "info" : "error", undefined, this.detachedPushAction(r));
           return;
         }
         const successMsg =
@@ -9330,12 +9722,15 @@ class App {
               : l10n.t("Push failed.");
       toast(cleanErr(e) || failMsg, "error");
     } finally {
-      this.syncing = false;
-      (this.screenEl ?? document).querySelector(".topbar-sync")?.classList.remove("busy");
-      // Restore the widget from its in-flight face (success already repainted
-      // it via updateSync; this covers the failure path).
+      this.syncing = undefined;
       this.renderSyncWidget?.(this.syncStatus);
     }
+  }
+
+  /** "New branch…" for a push the bridge refused over a detached HEAD
+   *  (`PushActionResult.detached`) — the one door onto the way on. */
+  private detachedPushAction(r: PushActionResult): { label: string; onClick: () => void } | undefined {
+    return r.detached ? { label: l10n.t("New branch…"), onClick: () => this.newBranch() } : undefined;
   }
 
   private openSyncMenu(anchor: HTMLElement): void {
@@ -10296,7 +10691,7 @@ class App {
     // touched — deleted the transcript and the Stop button out from under a run
     // that kept going. Held by identity, so nothing is refetched or rebuilt.
     this.invalidateKeptViews();
-    await this.refreshRefs();
+    await Promise.all([this.refreshRefs(), this.updateSync().catch(() => {})]);
     // Settings shows NOTHING derived from the repo's disk state — and this runs
     // on every window FOCUS. Rebuilding it here destroyed the GitHub device-flow
     // card the instant the user came back from authorizing in the browser: the
@@ -10641,6 +11036,7 @@ class App {
   private async selectCommit(sha: string): Promise<void> {
     this.selectedSha = sha;
     this.selectionSummary.cancel(); // a pending "N commits selected" answer is for a selection that is gone
+    this.selectionFiles.cancel(); // and so are its files (#161)
     // Loading a commit's details is a round trip, and this pane used to sit
     // showing the PREVIOUS commit's files the whole time — so a slow load was
     // indistinguishable from a fast one, and a FAILED load was invisible: the
@@ -10705,6 +11101,13 @@ class App {
         );
       }
     });
+    // Each changed file's row also opens the file itself, from the working
+    // tree, in your editor — the diff is what the row's own click opens (#146).
+    panel.openWorkspaceFile = true;
+    panel.addEventListener("gs-workspace-file-open", (e) => {
+      void openWorkingFile((e as CustomEvent<{ path: string }>).detail.path);
+    });
+    this.wireFileMenu(panel);
     panel.addEventListener("gs-copy", (e) => {
       const detail = (e as CustomEvent).detail as { text: string };
       void copyText(detail.text, "Copied.");
@@ -10771,6 +11174,37 @@ class App {
   }
 
 
+  /**
+   * A changed file's or folder's context menu in the details pane (#172) —
+   * one wiring for one commit's files (renderDetails) and several commits'
+   * (showSelection): the working-tree file, Finder / Explorer, and its path.
+   * Open Changes and Expand / Collapse All are the pane's own. No Show File
+   * History: the app has no history of a file to show.
+   */
+  private wireFileMenu(panel: CommitDetailsEl): void {
+    panel.fileActions = ["openFile", "revealInOS", "copyPath", "copyRelativePath"];
+    panel.revealInOSLabel = REVEAL_LABEL;
+    panel.addEventListener("gs-file-action", (e) => {
+      const d = (e as CustomEvent<FileActionRequest>).detail;
+      switch (d.action) {
+        case "openFile":
+          if (!d.dir) void openWorkingFile(d.path);
+          break;
+        case "revealInOS":
+          void revealWorkingFile(d.path);
+          break;
+        case "copyPath": {
+          const root = this.currentRepo?.root;
+          if (root) void copyText(repoFilePath(root, d.path), l10n.t("Copied the path."));
+          break;
+        }
+        case "copyRelativePath":
+          void copyText(d.path, l10n.t("Copied the path."));
+          break;
+      }
+    });
+  }
+
   /** Tear down the in-view commit diff: dispose the editor, drop the pane,
    *  give the graph its width back. */
   private closeGraphDiff(): void {
@@ -10780,6 +11214,8 @@ class App {
       this.activeMonacoView = undefined;
     }
     this.diffSurfaceEl = undefined;
+    // The pane lit the file whose diff this was (#158): no diff, no light.
+    this.detailsEl?.querySelector<CommitDetailsEl>("gitstudio-commit-details")?.setActiveFile();
     // Drops the Diff tab from the dock's tab strip and, if it was the tab on
     // screen, hands the dock back to Terminal. The dock itself stays where the
     // user put it — closing a diff is not a reason to close their terminal.
@@ -10946,7 +11382,36 @@ class App {
     await this.runAction({ action, sha } as Parameters<App["runAction"]>[0]);
   }
 
-  private async openFile(file: ChangedFile, sha?: string): Promise<void> {
+  /**
+   * The details pane lights the file the dock's diff now shows (#158) when it
+   * is that pane's commit (`sha`, or the working tree when there is none),
+   * and nothing when it is another commit's: a file opened from elsewhere
+   * (a commit peek) must not leave the pane lighting the one before it.
+   */
+  private lightOpenFile(path: string, sha?: string): void {
+    const pane = this.detailsEl?.querySelector<CommitDetailsEl>("gitstudio-commit-details");
+    if (!pane) return;
+    // The "N commits selected" summary (#161): `sha` is then its selectionKey
+    // when the file is one of its own, and anything else lights nothing there.
+    if (pane.selection) {
+      if (sha?.startsWith("selection:")) pane.setActiveFile(sha, path);
+      else pane.setActiveFile();
+      return;
+    }
+    const shown = pane.details;
+    if (!shown) return;
+    const same = sha
+      ? shown.kind !== "wip" && sha.length >= 7 && (shown.sha.startsWith(sha) || sha.startsWith(shown.sha))
+      : shown.kind === "wip";
+    if (same) pane.setActiveFile(shown.sha, path);
+    else pane.setActiveFile();
+  }
+
+  /**
+   * `range`: a file of the selection summary's combined change (#161) — read
+   * two-dot between those revisions, where `sha` is then the summary's key.
+   */
+  private async openFile(file: ChangedFile, sha?: string, range?: { from: string; to: string }): Promise<void> {
     // The diff opens in the BOTTOM DOCK, beside Terminal and Output.
     //
     // It used to open inside the commit-details column, and that was measurably
@@ -10968,6 +11433,7 @@ class App {
     dock.openDetails();
     const surface = dock.detailsSurface();
     if (!surface) return;
+    this.lightOpenFile(file.path, sha);
     // NO header of our own. DiffPanel already draws one carrying the path and
     // the Inline/Split toggle, so adding a second printed the filename twice,
     // one line above itself. The file's identity goes on the TAB instead, which
@@ -10993,11 +11459,19 @@ class App {
     const panel = this.diffPanel;
     if (!panel) return;
     const gen = ++this.diffGen;
-    const diff = await host.invoke("file:diff", {
-      path: file.path,
-      sha,
-      ...(sha && file.oldPath ? { oldPath: file.oldPath } : {}),
-    });
+    const diff = range
+      ? await host.invoke("compare:fileDiff", {
+          base: range.from,
+          head: range.to,
+          path: file.path,
+          ...(file.oldPath ? { leftPath: file.oldPath } : {}),
+          mode: "two-dot",
+        })
+      : await host.invoke("file:diff", {
+          path: file.path,
+          sha,
+          ...(sha && file.oldPath ? { oldPath: file.oldPath } : {}),
+        });
     if (gen !== this.diffGen || panel !== this.diffPanel) return;
     if (!diff) {
       // The FOURTH caller of this shape, and the last one still laundering a
@@ -11095,12 +11569,24 @@ class App {
     this.closeGraphDiff();
     if (shas.length < 2) {
       this.selectionSummary.cancel();
+      this.selectionFiles.cancel();
       this.showDetailsPlaceholder();
       return;
     }
     const panel = document.createElement("gitstudio-commit-details") as CommitDetailsEl;
     panel.className = "details-panel";
-    panel.selection = { commits: this.graph?.summaryCommits(shas) ?? [] };
+    panel.selection = { commits: this.graph?.summaryCommits(shas) ?? [], files: "loading" };
+    // A file of their combined change (#161): its diff across them, in the dock.
+    panel.addEventListener("gs-selection-file-open", (e) => {
+      const d = (e as CustomEvent<SelectionFileRequest>).detail;
+      void this.openFile({ path: d.path, status: d.status, oldPath: d.oldPath }, d.key, { from: d.from, to: d.to });
+    });
+    // Each row also opens the file itself from the working tree, as one commit's do (#146).
+    panel.openWorkspaceFile = true;
+    panel.addEventListener("gs-workspace-file-open", (e) => {
+      void openWorkingFile((e as CustomEvent<{ path: string }>).detail.path);
+    });
+    this.wireFileMenu(panel);
     panel.addEventListener("gs-selection-action", (e) => {
       const d = (e as CustomEvent<{ id: string; shas: string[] }>).detail;
       void this.runMany(d.id as ManyAction, d.shas);
@@ -11134,6 +11620,15 @@ class App {
           ...panel.selection,
           actions: manyMenuRows(shas.length, can).map((r) => ({ id: r.action, label: r.label, icon: r.icon, danger: r.danger })),
         };
+      });
+    void this.selectionFiles
+      .run(async () => {
+        await this.whenInFront();
+        return host.invoke("commits:files", { shas }).catch(() => "failed" as const);
+      })
+      .then((files) => {
+        if (!files || !panel.selection) return;
+        panel.selection = { ...panel.selection, files };
       });
   }
 
@@ -11334,11 +11829,18 @@ class TabShell {
   }
 
   async start(): Promise<void> {
+    // A shell call, not a tab's: no tab exists yet, and none owns the answer.
+    await shellHost.invoke("settings:get", undefined)
+      .then((v) => applyEditorFontSize(v.editorFontSize))
+      .catch(() => applyEditorFontSize(DEFAULT_EDITOR_FONT_SIZE));
     document.getElementById("root")!.replaceChildren(this.strip.el, this.stage);
     // Before anything can invoke a commit-applying command: the one place that
     // asks Stash & Retry or Cancel for all of them (bridge.ts). It holds its
     // question while the tab it was asked in stays in front.
     installInTheWayAsker(() => currentSession()?.root);
+    // And the side a merge commit's cherry-pick or revert takes, asked the
+    // same way for every door.
+    installMergeSideAsker(() => currentSession()?.root);
     // Catch-all error boundary: a rejected promise or thrown render should never
     // leave the app silently broken — surface it as a toast. BUT skip the benign
     // Monaco worker noise (it asks the base worker for TS language-service methods

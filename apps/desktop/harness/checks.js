@@ -1287,6 +1287,125 @@
      * `?ws=1` adds a file whose only change is a re-indent and some trailing
      * spaces; `.jb-stage-tick` is one per change block and is plain DOM.
      */
+    /**
+     * Settings > Code and comparisons sets where every comparison starts
+     * (#146) - and the Changes view's kept panel, open before the change,
+     * follows it: the toggle reads on, and the whitespace-only file is clean.
+     * Then back, so the stored choice does not leak into other cases.
+     */
+    "settings-sets-where-comparisons-start": async (f) => {
+      const c = check(f);
+      const ticks = () => $$(".jb-stage-tick").length;
+      c.ok(ticks() > 0, "precondition: with whitespace shown, the re-indent is a change");
+      const pick = async (value) => {
+        $('[data-view="settings"]')?.click();
+        await settle(500);
+        const b = $$('.settings-seg-btn[data-diff-default="' + value + '"]')[0];
+        c.ok(!!b, "Settings offers " + value);
+        b?.click();
+        await settle(100);
+        c.eq(b?.getAttribute("aria-pressed"), "true", "and " + value + " reads as chosen");
+        $('[data-view="changes"]')?.click();
+        await settle(1600);
+      };
+      await pick("trailing");
+      c.eq($(".dc-ws")?.getAttribute("aria-pressed"), "true", "back in Changes, the toggle says whitespace is ignored");
+      c.eq(ticks(), 0, "and the whitespace-only file has no changes left");
+      await pick("none");
+      c.eq($(".dc-ws")?.getAttribute("aria-pressed"), "false", "set back, the toggle follows");
+      c.ok(ticks() > 0, "and the re-indent is a change again");
+    },
+
+    /**
+     * The commit details' working-tree button (#146) opens the file itself in
+     * your favourite editor; the row's own click still opens its diff.
+     */
+    "a-changed-file-opens-in-your-editor": async (f) => {
+      const c = check(f);
+      noAnimation();
+      await settle(600);
+      const sr = $("gitstudio-graph")?.shadowRoot;
+      if (!sr) return c.ok(false, "the graph is mounted");
+      // A commit the shim has details for (the Shift-click stack's newest).
+      sr.querySelector('.row[data-sha="3c0ffee1a2b3c4d5e6f7"]')
+        ?.dispatchEvent(new MouseEvent("click", { bubbles: true, composed: true, cancelable: true }));
+      await settle(800);
+      const psr = $(".graph-details gitstudio-commit-details")?.shadowRoot;
+      const row = psr && $$(".file", psr).find((r) => !!r.querySelector(".fopen"));
+      c.ok(!!row, "a changed file's row offers its working-tree copy");
+      if (!row) return;
+      c.eq($$(".file.deleted .fopen", psr).length, 0, "a deleted file offers none");
+      // The shadow root carries a hand-picked codicon subset: a glyph missing
+      // from it is a blank button that still passes every other assertion.
+      const glyph = getComputedStyle(row.querySelector(".fopen .codicon"), "::before").content;
+      c.ok(glyph !== "none" && glyph !== "", `the button draws its icon (content: ${glyph})`);
+      const path = (row.getAttribute("title") || "").split(" → ").pop();
+      const before = window.__GS_EDITORS.openedFiles.length;
+      row.querySelector(".fopen").click();
+      await settle(300);
+      c.eq(window.__GS_EDITORS.openedFiles.slice(before).join(","), path, "the file is asked for, by its path in the repository");
+      c.match($$(".toast-msg").map((t) => text(t)).join(" | "), /Opening in VSCode/, "and it says where it is opening");
+      c.eq($$(".graph-details .jb-app").length, 0, "the button opened no diff");
+    },
+
+    /**
+     * #158: the file whose diff is open is lit in the commit details' Files
+     * changed, as the graph lights its selected commit — the desktop's list
+     * selection, and no bar. Another file moves the light; closing the dock's
+     * diff tab puts it out; another commit starts with none.
+     */
+    "the-open-diffs-file-is-lit": async (f) => {
+      const c = check(f);
+      noAnimation();
+      await settle(600);
+      const sr = $("gitstudio-graph")?.shadowRoot;
+      if (!sr) return c.ok(false, "the graph is mounted");
+      const pick = async (sha) => {
+        sr.querySelector(`.row[data-sha="${sha}"]`)
+          ?.dispatchEvent(new MouseEvent("click", { bubbles: true, composed: true, cancelable: true }));
+        await settle(1200);
+      };
+      const pane = () => $(".graph-details gitstudio-commit-details");
+      const files = () => $$(".ftree .file:not(.dir)", pane()?.shadowRoot);
+      const lit = () => $$(".file.active", pane()?.shadowRoot);
+      // A commit the shim gives several files (a1b2c3d4: four views changed).
+      await pick("a1b2c3d4e5f60718293a");
+      c.ok(files().length >= 2, `the commit lists its files (${files().length})`);
+      if (files().length < 2) return;
+      c.eq(lit().length, 0, "nothing is lit before a diff is opened");
+      const [first, second] = files();
+      first.click();
+      await settle(800);
+      c.ok(!!$(".term-tab-close"), "the diff opened in the dock, with its tab");
+      c.eq(lit().length === 1 && lit()[0] === first, true, "the clicked file is lit");
+      c.eq(first.getAttribute("aria-selected"), "true", "and says it is the selected one");
+      // The desktop's own selection, fed to the shared pane as the --vscode-* name.
+      const want = getComputedStyle(pane()).getPropertyValue("--vscode-list-activeSelectionBackground").trim();
+      const probe = document.createElement("div");
+      probe.style.background = want;
+      document.body.appendChild(probe);
+      const sel = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      c.eq(getComputedStyle(first).backgroundColor, sel, "filled with the list selection the graph's selected commit wears");
+      c.ok(getComputedStyle(first).backgroundColor !== getComputedStyle(second).backgroundColor, "and only it");
+      const s = getComputedStyle(first);
+      c.eq([s.borderLeftWidth, s.boxShadow, s.outlineStyle].join(" "), "0px none none", "with no bar, edge or ring");
+      files()[1].click();
+      await settle(800);
+      c.eq(lit().length === 1 && lit()[0] === files()[1], true, "another file moves the light");
+      $(".term-tab-close")?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      await settle(400);
+      c.ok(!$(".term-tab-close"), "the dock's diff tab closed");
+      c.eq(lit().length, 0, "its diff closed: nothing is lit");
+      files()[0].click();
+      await settle(800);
+      c.eq(lit().length, 1, "opened again, lit again");
+      // Another commit the shim has details for (?stack=1's newest).
+      await pick("3c0ffee1a2b3c4d5e6f7");
+      c.ok(files().length >= 1, `the other commit lists its files (${files().length})`);
+      c.eq(lit().length, 0, "another commit starts with nothing lit");
+    },
+
     "whitespace-toggle-agrees-across-diff-views": async (f) => {
       const c = check(f);
       const ws = $(".dc-ws");
@@ -2511,25 +2630,42 @@
       c.eq(JSON.stringify(dock?.payload), JSON.stringify({ variant: "dark", style: "neon" }), "the Dock was told Neon at launch");
     },
 
-    // The dock is an overlay footer: it does not shrink the scrollers above it,
-    // so long views add `--dock-reserve` to their bottom padding to clear it.
-    // Every path that changes the dock's height must republish that value —
-    // collapse, the keyboard resizer, setHeight, reclamp all did, and the
-    // POINTER DRAG did not, so dragging the dock taller put the end of every
-    // long list back underneath it.
-    "the-dock-reserve-tracks-the-dock": async (f) => {
+    "the-dock-fits-its-host": async (f) => {
+      const c = check(f);
+      const host = $(".main-stack");
+      const grip = $(".dock-resizer");
+      const body = $(".dock-body");
+      const checkFit = () => {
+        c.ok($(".dock-mount").getBoundingClientRect().bottom <= host.getBoundingClientRect().bottom + 1,
+          "the terminal ends inside the host");
+        c.ok(host.querySelector(".view-host").clientHeight >= Math.floor(host.clientHeight / 10),
+          "the view retains a tenth of the host");
+      };
+      grip.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+      await settle(250);
+      c.ok(body.clientHeight > host.clientHeight * 0.75, "End expands the dock");
+      checkFit();
+
+      const before = body.clientHeight;
+      host.style.maxHeight = `${host.clientHeight - 100}px`;
+      window.dispatchEvent(new Event("resize"));
+      await settle(300);
+      c.ok(body.clientHeight < before, "the dock shrinks with its host");
+      checkFit();
+    },
+
+    // Resizing changes the view height and the viewport offset used by graph menus.
+    "the-view-resizes-with-the-dock": async (f) => {
       const c = check(f);
       const host = $(".main-stack");
       c.ok(!!host, "the dock's host is present");
       const body = $(".dock-body");
       c.ok(!!body, "the dock is open");
       if (!host || !body) return;
-      const read = () => parseFloat(getComputedStyle(host).getPropertyValue("--dock-reserve")) || 0;
-      const before = read();
-      c.ok(before > 0, `an open dock reserves space (${before}px)`);
+      const before = body.clientHeight;
 
       // Drag the top edge upward — the same path a pointer takes.
-      const grip = $(".dock-resizer, .dock-grip, [class*=resizer]");
+      const grip = $(".dock-resizer");
       c.ok(!!grip, "the dock offers a resize grip");
       if (!grip) return;
       const at = grip.getBoundingClientRect();
@@ -2539,12 +2675,25 @@
       window.dispatchEvent(new PointerEvent("pointerup", { ...opts, clientY: at.top - 120 }));
       await settle(250);
 
-      const after = read();
-      const h = parseFloat(getComputedStyle(body).height) || 0;
-      c.ok(
-        Math.abs(after - h) < 2,
-        `the reserve follows the drag (reserve ${Math.round(after)}px vs dock ${Math.round(h)}px)`,
-      );
+      const view = host.querySelector(".view-host");
+      const dock = host.querySelector(".dock-mount");
+      const expanded = view.clientHeight;
+      c.ok(Math.abs(view.getBoundingClientRect().bottom - dock.getBoundingClientRect().top) < 2,
+        "the view ends at the resized dock");
+      const panes = [...view.querySelectorAll(":scope > *, .dc-lists, .diff-surface, .list-body, .monaco-editor, gitstudio-graph")]
+        .filter((pane) => pane.clientHeight > 0);
+      c.ok(panes.length > 0, "the center view has visible content");
+      for (const pane of panes) {
+        c.ok(pane.getBoundingClientRect().bottom <= dock.getBoundingClientRect().top + 1,
+          `${pane.className} stays above the dock after resizing`);
+      }
+      dock.querySelector(".dock-chevron").click();
+      await settle(250);
+      c.ok(view.clientHeight > expanded, "collapsing restores the view height");
+      dock.querySelector(".dock-chevron").click();
+      await settle(250);
+      c.eq(view.clientHeight, expanded, "reopening restores the split");
+      c.ok(body.clientHeight > before, "the drag enlarged the dock");
     },
 
     "row-meta-columns-align": (f) => {
@@ -8171,16 +8320,6 @@
       }
     },
 
-    /**
-     * Every long scroller clears the dock.
-     *
-     * The dock's body FLOATS in `.dock-overlay` — absolute, bottom: 0 — so
-     * opening it never reflows the view above, which means it COVERS the bottom
-     * of whatever is behind it. `--dock-reserve` exists for exactly that, and
-     * three scrollers already added it; `.det-scroll` did not, so with the dock
-     * open the last screenful of EVERY detail page — issues, pull requests,
-     * releases, commits, the log — could not be brought into view at all.
-     */
     "a-detail-page-clears-the-dock": async (f) => {
       const c = check(f);
       const mount = $(".dock-mount");
@@ -8189,16 +8328,12 @@
       if (!mount || !sc) return;
       c.eq(getComputedStyle(sc).paddingBottom, "0px", "collapsed, it reserves nothing");
 
-      // The dock publishes its height on its host; simulate it being open.
-      const host = mount.parentElement;
-      host.style.setProperty("--dock-reserve", "240px");
+      const before = sc.clientHeight;
+      $(".dock-chevron").click();
       await settle(250);
-      c.eq(
-        getComputedStyle(sc).paddingBottom,
-        "240px",
-        "open, the page reserves room so its last screenful can be scrolled clear",
-      );
-      host.style.removeProperty("--dock-reserve");
+      c.ok(sc.clientHeight < before, "opening the dock shrinks the detail scroller");
+      c.ok(sc.getBoundingClientRect().bottom <= mount.getBoundingClientRect().top + 1,
+        "the detail scroller ends above the dock");
     },
 
     /**
@@ -9074,6 +9209,21 @@
         c.match(text(pill) || "", worst, `the pill agrees with the rows (${text(pill)} vs ${states.join("/")})`);
       }
       c.match(text('.gh-subtab[data-sub="checks"]') || "", /Checks \(\d+\)/, "the Checks tab carries its count like its siblings");
+    },
+
+    /**
+     * A PR with no CI at all: GitHub's combined status answers "pending" with
+     * total_count 0 for it, and the rail read "Pending" beside "Checks (0)"
+     * (and the page polled forever). Main rolls statuses and check runs up
+     * now, so the rail says there are none.
+     */
+    "a-pr-with-no-ci-says-no-checks": async (f) => {
+      const c = check(f);
+      await settle(500);
+      c.ok(!$(".det-checks-pill"), "no Checks pill when there are no checks");
+      const rail = $$(".det-prop-none").map((x) => text(x));
+      c.ok(rail.some((t) => /No checks/.test(t)), `the rail says "No checks" (${rail.join(" / ")})`);
+      c.match(text('.gh-subtab[data-sub="checks"]') || "", /Checks \(0\)/, "beside a Checks (0) tab");
     },
 
     /** A menu near the right edge hangs from its trigger's right edge, keeping the window margin. */
@@ -10562,8 +10712,10 @@
      * "show me only these branches". The picker is: tick refs and the host
      * rebuilds the graph from page 0 around exactly those refs — HEAD only
      * when detached, so "Show only" another branch is that branch alone (the
-     * released 1.13.0 walked the current branch beside it) — and the chips
-     * follow (an unticked ref draws none, the current branch included).
+     * released 1.13.0 walked the current branch beside it) — and the branch
+     * chips follow (an unticked branch draws none, the current one included),
+     * while a tag on a drawn commit keeps its chip in every scope (#159: the
+     * scope picks the history, the tags decorate it).
      * Presets are sent as what they MEAN ("@current") and come back resolved
      * and lit, All restores everything, Escape hands focus back to the
      * trigger, and a chip's own menu narrows to that chip.
@@ -10626,9 +10778,11 @@
       c.ok(!hasRow(REMOTE_ONLY), "(that one)");
       c.ok(!!chip("main"), "the current branch has its chip — it is what the preset ticks");
       c.ok(!chip("main")?.dataset.remotes, "without its folded origin/main — that ref is not ticked");
-      c.ok(!chip("desktop-v1.5.1") && !sr.querySelector(".chip-tag"), "an unticked tag draws no chip");
-      c.ok(!sr.querySelector(".chip-overflow"), "and nothing is left to fold behind a +N pill");
-      c.ok(!chip("redesign/issues-detail"), "nor does an unticked local branch");
+      // #159: every preset ticks branches only, and a tag used to be kept
+      // only when ticked — so no preset drew one, and a release tag right
+      // there on main's line vanished as the scope narrowed.
+      c.ok(!!chip("desktop-v1.5.1"), "a tag on a commit the scope draws keeps its chip, ticked or not (#159)");
+      c.ok(!chip("redesign/issues-detail"), "an unticked local branch draws none");
       c.eq(label(), "main (current)", "the trigger names the preset and the branch it means now");
       c.ok(!!pop(), "and the picker stays open for the next tick");
       c.ok(
@@ -10650,7 +10804,7 @@
         "ticking a second ref adds it",
       );
       c.ok(!sr.querySelector(".gh-branches-pop .gh-preset.active"), "a hand-picked selection lights no preset");
-      c.ok(!!chip("desktop-v1.5.1"), "and its chip comes back");
+      c.ok(!!chip("desktop-v1.5.1"), "and its chip stays");
       c.eq(label(), "main, desktop-v1.5.1", "two names fit the trigger");
 
       // ── All restores everything ──
@@ -10689,8 +10843,8 @@
         "Show only this branch narrows to it",
       );
       c.ok(!sr.querySelector(".gh-chip-menu"), "and the menu closes");
-      c.ok(!hasRow(REMOTE_ONLY) && !!chip("redesign/issues-detail") && !chip("desktop-v1.5.1"),
-        "the graph is that branch, chips included");
+      c.ok(!hasRow(REMOTE_ONLY) && !!chip("redesign/issues-detail"), "the graph is that branch, chips included");
+      c.ok(!!chip("desktop-v1.5.1"), "and the tag on the trunk it forked from, which it reaches, keeps its chip");
       c.ok(!hasRow("9f8e7d6c5b4a39281706") && !chip("main"),
         "and not the current branch beside it: main's tip is not on it, and main is not ticked");
       c.eq(label(), "redesign/issues-detail", "the trigger names it");
@@ -10720,6 +10874,60 @@
       c.eq(sent?.payload?.action, "checkout-ref", "the checkout goes out as a ref checkout");
       c.eq(sent?.payload?.refKind, "remote", "…as a remote");
       c.eq(sent?.payload?.fullName, "refs/remotes/origin/chore/dependabot-bump", "…by its full name, never the chip's short one");
+    },
+
+    /**
+     * A remembered scope that walks NOTHING keeps the way out (crash report
+     * #97's neighbour). HEAD on a branch with no commits yet — an orphan, an
+     * init + fetch — and "Current branch" remembered: the walk is empty while
+     * the other branches have their whole history. The crafted "No commits
+     * yet" tile replaced the whole graph, the "Show branches" picker with it,
+     * and every reload walked the same remembered scope — so those branches
+     * could not be reached from the graph at all. The tile is for a history
+     * that is empty under All; a scope's empty graph keeps its header.
+     */
+    "a-scope-that-walks-nothing-keeps-its-picker": async (f) => {
+      const c = check(f);
+      await settle(700);
+      const host = $("gitstudio-graph");
+      const sr = host?.shadowRoot;
+      c.ok(!!host?.isConnected, "the graph element is on screen, not replaced by a tile");
+      // The tile by its own words: the details pane beside it has a
+      // .list-empty of its own (hidden while there is no history).
+      const tile = [...document.querySelectorAll(".graph-view .list-empty")].find((n) =>
+        /This branch has no history/.test(text(n)),
+      );
+      c.ok(!tile, "no crafted tile in its place");
+      if (!sr) return;
+      const loads = () => window.__GS_GRAPH_LOADS || [];
+      c.eq(JSON.stringify(loads()[0]?.walked), "[]", "sanity: the remembered Current branch walked nothing");
+      c.eq(sr.querySelectorAll(".row").length, 0, "no rows under it");
+      c.ok(/No commits yet/.test(text(sr.querySelector(".placeholder"))), "the graph's own empty state says why");
+      const trigger = sr.querySelector(".gh-branches");
+      c.ok(!!trigger && trigger.getClientRects().length > 0, "the Show branches trigger is there to widen it");
+      trigger?.click();
+      await settle(300);
+      sr.querySelector(".gh-branches-pop .gh-preset[data-preset=all]")?.click();
+      await settle(700);
+      c.eq(loads().at(-1)?.refs, null, "All asks for every branch");
+      c.ok(sr.querySelectorAll(".row").length >= 11, `and the other branches' history is drawn (${sr.querySelectorAll(".row").length} rows)`);
+    },
+
+    /**
+     * …but a repository with no commits at all, just initialised, gets the
+     * crafted tile whatever scope is remembered for it (review of #162):
+     * there is no branch to widen to, so no picker to keep.
+     */
+    "a-fresh-repository-gets-the-tile-under-any-scope": async (f) => {
+      const c = check(f);
+      await settle(700);
+      const loads = () => window.__GS_GRAPH_LOADS || [];
+      c.eq(JSON.stringify(loads()[0]?.walked), "[]", "sanity: the remembered Current branch walked nothing");
+      const tile = [...document.querySelectorAll(".graph-view .list-empty")].find((n) =>
+        /This branch has no history/.test(text(n)),
+      );
+      c.ok(!!tile, "the crafted tile is up");
+      c.ok(!$("gitstudio-graph")?.isConnected, "in the graph's place");
     },
 
     /**
@@ -10764,7 +10972,13 @@
       if (!row) return;
       c.eq(text(row), "Drop commit…", "its label");
       c.ok(row.classList.contains("ctx-danger"), "danger-styled like Reset (hard)");
-      c.eq(row.previousElementSibling?.dataset.action, "revert", "right after Revert");
+      // In Revert's group: right after it, or after Edit message… where that
+      // is offered too (contextMenu.ts puts reword, then drop, after revert).
+      const before = row.previousElementSibling?.dataset.action;
+      c.ok(
+        before === "revert" || (before === "reword" && row.previousElementSibling?.previousElementSibling?.dataset.action === "revert"),
+        `right after Revert (or Revert, then Edit message…) — after "${before}"`,
+      );
       c.eq(row.nextElementSibling?.dataset.action, "reset-soft", "and before the resets");
       const red = getComputedStyle(row).color;
       const plain = getComputedStyle($(".ctx-menu [data-action=revert]")).color;
@@ -10945,6 +11159,23 @@
       c.eq(text(pane3?.querySelector(".sum-title")), "3 commits selected", "the pane follows");
       c.ok($$(".actions .act", pane3).some((b) => text(b) === "Squash 3 commits…"), "three next to each other can be squashed");
       c.ok(!$$(".actions .act", pane3).some((b) => /Compare/.test(text(b))), "compare is for exactly two");
+
+      // Their files, as one change (#161): asked of main for these commits,
+      // listed as one commit's are, and a row opens its diff across them —
+      // two-dot, between the revisions main named, lit while it is open.
+      await settle(300);
+      c.ok(sent("commits:files").some((r) => (r.payload?.shas || []).join() === S.join()), "it asked main for their files");
+      const fileRows = () => $$('.ftree [role="treeitem"]', pane3);
+      const fname = (r) => text(r?.querySelector(".fname"));
+      c.eq(fileRows().map(fname).join(", "), "graphMount.ts, multiSelect.ts, selectionSummary.ts", "the run's three files");
+      c.eq(text(pane3?.querySelector(".files-head")).replace(/\s+/g, " "), "Files changed 3 +106−11", "counted, with the run's line totals");
+      const diffsAsked = sent("compare:fileDiff").length;
+      fileRows().find((r) => fname(r) === "graphMount.ts")?.click();
+      await settle(500);
+      const fileAsked = sent("compare:fileDiff").slice(diffsAsked).at(-1)?.payload;
+      c.ok(fileAsked && fileAsked.mode === "two-dot" && fileAsked.head === S[0] && fileAsked.path === "apps/desktop/src/renderer/graphMount.ts"
+        && fileAsked.leftPath === "apps/desktop/src/renderer/graphHost.ts", `its diff across them is asked for (${JSON.stringify(fileAsked)})`);
+      c.eq($$(".file.active", pane3).map(fname).join(), "graphMount.ts", "and its row is lit");
 
       // Escape, where a person's would land: the focused list.
       const asked = sent("commit:details").length;
@@ -11637,17 +11868,6 @@
       c.eq(p?.refKind, "remote", "…so the main process creates or switches to the local branch");
     },
 
-    /**
-     * The Branches picker clears the terminal dock.
-     *
-     * The dock is an overlay footer — it shrinks nothing above it — and the
-     * picker was sized to the viewport, which is the whole window here, so
-     * with the dock expanded its tail (the Tags group, the "N of M ticked"
-     * hint) sat under the terminal: those rows hit-tested to xterm. The dock
-     * publishes its height as `--dock-reserve`, custom properties inherit
-     * through the shadow boundary, and the picker measures the room it
-     * really has. Driven with the dock dragged taller, the way it gets there.
-     */
     "the-branch-picker-clears-the-dock": async (f) => {
       const c = check(f);
       await settle(600);
@@ -11657,10 +11877,6 @@
       const body = $(".dock-body");
       c.ok(!!body, "the dock is expanded");
       if (!sr || !body) return;
-      // Drag the top edge up a little — through the pointer path, so the
-      // reserve is republished the way a real drag republishes it. The window
-      // is 700px tall here: with the dock at its default the old shell already
-      // ran 190px under it; 60px more leaves the list less than its floor.
       const grip = $(".dock-resizer");
       c.ok(!!grip, "the dock offers a resize grip");
       if (!grip) return;
@@ -11671,8 +11887,7 @@
       window.dispatchEvent(new PointerEvent("pointerup", { ...opts, clientY: at.top - 60 }));
       await settle(300);
       const overlayTop = $(".dock-overlay").getBoundingClientRect().top;
-      const reserve = parseFloat(getComputedStyle($(".main-stack")).getPropertyValue("--dock-reserve")) || 0;
-      c.ok(reserve > 300, `the dock is tall enough to be in the way (${Math.round(reserve)}px)`);
+      c.ok(body.clientHeight > 300, "the dock occupies over 300px");
 
       sr.querySelector(".gh-branches")?.click();
       await settle(400);
@@ -12037,6 +12252,47 @@
      * archive box, which says "archive", while the extension had moved on:
      * the same verb, two different pictures.
      */
+    "changes-toolbar-pops-the-latest-stash": async (f) => {
+      const c = check(f);
+      await settle(800);
+      const pop = () => $(".dc-stash-pop");
+      const stash = () => $(".dc-stash");
+      const paths = () => $$(".dc-file").map((row) => row.dataset.path).sort();
+      const before = paths();
+      c.ok(before.length > 0, "there are changed files to stash");
+      c.eq(stash()?.disabled, false, "Stash is enabled with changed files");
+      c.eq(pop()?.disabled, true, "Pop is disabled with no stashes");
+      c.ok(pop()?.querySelector(".codicon-git-stash-pop"), "Pop uses the stash pop glyph");
+      stash()?.click();
+      await settle(800);
+      c.eq(paths().length, 0, "stashing clears the list");
+      c.eq(stash()?.disabled, true, "Stash is disabled once the file list is empty");
+      c.eq(pop()?.disabled, false, "Pop is enabled after stashing");
+      pop()?.click();
+      await settle(800);
+      c.eq(JSON.stringify(paths()), JSON.stringify(before), "popping restores the working changes");
+      c.eq(stash()?.disabled, false, "Stash is enabled again when files return");
+      c.eq(pop()?.disabled, true, "Pop is disabled after removing the last stash");
+    },
+
+    "changes-toolbar-disables-stash-actions-when-both-lists-are-empty": async (f) => {
+      const c = check(f);
+      await settle(800);
+      const stash = $(".dc-stash");
+      const pop = $(".dc-stash-pop");
+      c.eq($$(".dc-file").length, 0, "Changes starts empty");
+      c.eq(stash?.disabled, true, "Stash starts disabled");
+      c.eq(pop?.disabled, true, "Pop starts disabled");
+      const before = window.__GS_INVOKED.length;
+      stash?.click();
+      pop?.click();
+      await settle(250);
+      c.ok(
+        !window.__GS_INVOKED.slice(before).some((r) => r.channel === "stash:save" || r.channel === "stash:pop"),
+        "disabled buttons send no stash mutations",
+      );
+    },
+
     "every-stash-control-wears-the-stash-glyph": async (f) => {
       const c = check(f);
       await settle(1200);
@@ -13340,6 +13596,10 @@
       const split = $$(".diffmode-seg .cmp-mode-btn").find((b) => /split/i.test(text(b)));
       c.ok(!split.classList.contains("active"), "and deselects Split");
       c.ok(!!$(".diffmode-body")?.firstElementChild, "with an editor still in the body");
+      c.ok(!$(".diffmode-nav"), "Inline has no Split navigation buttons");
+      split.click();
+      const [prev, next] = $$(".diffmode-nav button");
+      c.ok(prev && next && !prev.disabled && !next.disabled, "Split offers Previous and Next buttons for a changed file");
     },
 
     /**
@@ -13929,6 +14189,10 @@
       const code = $('pre > code[class*="language-"]');
       c.ok(!!code, "the issue body has a highlighted fence");
       if (!code) return;
+      // Highlighting lands after the body paints (Monaco's colorizer is
+      // async); asserting at once raced it — a few KB more bundle made this
+      // fail one run in two on an unrelated change. Wait for it, bounded.
+      for (let i = 0; i < 30 && code.querySelectorAll("span").length <= 4; i++) await settle(100);
       c.ok(code.querySelectorAll("span").length > 4, "and it really was tokenized");
       const t = code.textContent || "";
       c.eq((t.match(/\u00a0/g) || []).length, 0, "no non-breaking spaces survive into the text");
@@ -15069,12 +15333,6 @@
       );
     },
 
-    // An open dock OVERLAYS the view area and publishes its height as
-    // `--dock-reserve`. Two surfaces ignored it: the Rebase footer, which is
-    // `position: sticky; bottom: 0`, and the Assistant's composer. The Start
-    // button, the rebase preview, the composer and every quick action sat
-    // behind an open terminal, with no scroll that reached them and no dock
-    // size that revealed them.
     "an-open-dock-does-not-bury-a-footer": async (f) => {
       const c = check(f);
       const chev = $(".dock-chevron");
@@ -15083,13 +15341,7 @@
       chev.click();
       await settle(900);
 
-      // Published on the dock's HOST, which is the main stack — not on :root.
-      const host = $(".main-stack");
-      c.ok(!!host, "the dock's host is present");
-      if (!host) return;
-      const reserve =
-        parseFloat(getComputedStyle(host).getPropertyValue("--dock-reserve")) || 0;
-      c.ok(reserve > 40, `the dock reserves real space (${reserve}px)`);
+      c.ok($(".dock-body").clientHeight > 40, "the dock is expanded");
 
       const foot = $(".rb-foot");
       c.ok(!!foot, "the Rebase view has its footer");
@@ -15966,6 +16218,65 @@
       c.ok(!!none && !none.some((i) => /^Reset to/.test(text(i))), "a branch with no upstream has nothing to reset to");
       const gone = await menuOf("redesign/wave-1");
       c.ok(!!gone && !gone.some((i) => /^Reset to/.test(text(i))), "…nor one whose upstream is gone");
+    },
+
+    "command-click-checks-out-a-local-branch": async (f) => {
+      const c = check(f);
+      await settle(500);
+      const row = $(".branch-row:not(.is-current)");
+      if (!row) return c.ok(false, "there is another local branch to check out");
+      const name = row.dataset.ref;
+      const before = window.__GS_ROUTES.length;
+      // The platform's modifier: ⌘ on macOS, Ctrl elsewhere (renderer.ts).
+      const mac = /mac/i.test(navigator.platform);
+      row.querySelector(".sec-row-title").dispatchEvent(new MouseEvent("click", {
+        bubbles: true, metaKey: mac, ctrlKey: !mac,
+      }));
+      await settle(700);
+      const checkout = window.__GS_INVOKED.findLast(
+        (r) => r.channel === "commit:action" && r.payload?.action === "checkout-ref",
+      );
+      c.eq(checkout?.payload.fullName, `refs/heads/${name}`, "Command-click checks out the clicked branch");
+      c.ok(!window.__GS_ROUTES.slice(before).some((r) => r.view === "refdetail"), "Command-click stays on the list");
+      $(".branch-row").click();
+      await settle(700);
+      c.ok(window.__GS_ROUTES.slice(before).some((r) => r.view === "refdetail"), "a regular click opens branch details");
+    },
+
+    "branch-context-menu-follows-cursor-x": async (f) => {
+      const c = check(f);
+      await settle(1000);
+      const kind = new URLSearchParams(location.search).get("arg");
+      const row = $(kind === "worktrees" ? ".worktree-row" : kind === "stashes" ? ".stash-row" : kind ? ".ref-row" : ".branch-row");
+      const button = row?.querySelector(".lv-menu-btn");
+      if (!button) return c.ok(false, "the ref row has an ellipsis button");
+      const position = () => {
+        const menu = $(".dropdown[role='menu']");
+        return { left: menu?.offsetLeft, top: menu?.offsetTop };
+      };
+      button.click();
+      const buttonPosition = position();
+      const menuLabels = () => $$(".dropdown[role='menu'] .dropdown-item").map((item) => text(item)).join("\n");
+      const buttonLabels = menuLabels();
+      c.ok(buttonPosition.left !== undefined, "the ellipsis opens the menu");
+      const bounds = row.getBoundingClientRect();
+      const rightClick = (x, y) => {
+        row.dispatchEvent(new MouseEvent("contextmenu", {
+          bubbles: true, cancelable: true, button: 2, clientX: x, clientY: y,
+        }));
+        return position();
+      };
+      const x = Math.round(bounds.left) + 40;
+      const first = rightClick(x, bounds.top + 3);
+      const second = rightClick(x + 100, bounds.bottom - 3);
+      c.eq(first.left, x, "the menu starts at the first cursor x");
+      c.eq(second.left, x + 100, "another right-click moves the menu horizontally");
+      c.eq(second.top, first.top, "clicking higher or lower on the row keeps the menu at the same height");
+      c.eq(menuLabels(), buttonLabels, "both triggers offer the same actions");
+      button.click();
+      const reopened = position();
+      c.eq(reopened.left, buttonPosition.left, "the ellipsis restores its original horizontal placement");
+      c.eq(reopened.top, buttonPosition.top, "the ellipsis restores its original vertical placement");
     },
 
     /**
@@ -18011,6 +18322,77 @@
       const t = $$("#toast-stack .toast").find((x) => /Revert commit created/.test(text(x)));
       c.ok(!!t && t.classList.contains("toast-success"), "…and the revert is reported done");
       c.ok(!$(".toast-error"), "nothing red at any point");
+    },
+    // A merge commit's cherry-pick or revert: main answers its parents
+    // (`mergeSides`) and bridge.ts asks which side — the extension's question,
+    // in its words — then sends the same request again with `mainline`. It
+    // used to refuse and name the git command. ?mergepick= makes the commit a
+    // merge (see the shim).
+    /** The question, both sides offered in git's order; the pick goes with -m. */
+    "a-merge-cherry-pick-asks-which-side-and-sends-it": async (f) => {
+      const c = check(f);
+      $$("#toast-stack .toast").forEach((t) => t.remove());
+      const sent = () =>
+        (window.__GS_INVOKED || []).filter((r) => r.channel === "commit:action" && r.payload?.action === "cherry-pick");
+      const more = $$(".det-tb-actions button").find((x) =>
+        /actions for this commit/i.test(x.getAttribute("aria-label") || ""),
+      );
+      if (!more) return c.ok(false, "no actions menu to press");
+      more.click();
+      await settle(250);
+      const item = $$(".dropdown-item").find((i) => /^Cherry-pick onto current branch/.test(text(i) || ""));
+      if (!item) return c.ok(false, "no Cherry-pick to press");
+      item.click();
+      await settle(700);
+      c.match(text(".modal-title"), /^Cherry-pick the merge [0-9a-f]{7}$/, "it asks which side");
+      c.match(text(".modal-message"), /two sides/, "…saying why");
+      const labels = $$(".modal-choice-label").map((e) => text(e));
+      c.eq(labels.slice(0, 2).join(" | "), "Apply the changes that were merged in | Apply the changes of the branch it was merged into", "both sides, parent 1 first");
+      const subs = $$(".modal-choice-sub").map((e) => text(e));
+      c.match(subs[1] || "", /^b2b2b2b · feat\(desktop\): the branch window$/, "each side names its parent");
+      c.ok(!$(".toast-error"), "nothing is red");
+      const second = $$(".modal-choice").find((r) => /branch it was merged into/.test(text(r) || ""));
+      if (!second) return;
+      second.click();
+      await settle(800);
+      c.eq(sent().length, 2, "the cherry-pick is sent again — once");
+      const [first, again] = sent().map((r) => r.payload);
+      c.eq(first?.mainline, undefined, "the first request carried no side");
+      c.eq(again?.mainline, 2, "…the second carries the one picked");
+      c.eq(again?.sha, first?.sha, "…for the same commit");
+      c.ok(!$(".modal-card"), "the question is answered and gone");
+      const t = $$("#toast-stack .toast").find((x) => /Cherry-picked/.test(text(x)));
+      c.ok(!!t && t.classList.contains("toast-success"), "…and the cherry-pick is reported done");
+    },
+    /** Revert asks its own question; Cancel runs nothing and says nothing. */
+    "a-merge-revert-asks-which-branch-to-keep-and-cancel-says-nothing": async (f) => {
+      const c = check(f);
+      $$("#toast-stack .toast").forEach((t) => t.remove());
+      const sent = () =>
+        (window.__GS_INVOKED || []).filter((r) => r.channel === "commit:action" && r.payload?.action === "revert");
+      const more = $$(".det-tb-actions button").find((x) =>
+        /actions for this commit/i.test(x.getAttribute("aria-label") || ""),
+      );
+      if (!more) return c.ok(false, "no actions menu to press");
+      more.click();
+      await settle(250);
+      const item = $$(".dropdown-item").find((i) => /^Revert this commit/.test(text(i) || ""));
+      if (!item) return c.ok(false, "no Revert to press");
+      item.click();
+      await settle(350);
+      $(".modal-ok")?.click(); // Revert confirms first, as it always has
+      await settle(700);
+      c.match(text(".modal-title"), /^Revert the merge [0-9a-f]{7}$/, "it asks which branch to keep");
+      const labels = $$(".modal-choice-label").map((e) => text(e));
+      c.eq(labels.slice(0, 2).join(" | "), "Keep the branch this was merged into | Keep the branch that was merged in", "the revert's own words");
+      c.eq(labels.length, 2, "only the sides are choices — Cancel is the dialog's button");
+      const cancel = $$(".modal-actions button").find((b) => /^Cancel$/.test(text(b) || ""));
+      if (!cancel) return c.ok(false, "no Cancel to press");
+      cancel.click();
+      await settle(700);
+      c.ok(!$(".modal-card"), "the question closes");
+      c.eq(sent().length, 1, "nothing is sent again");
+      c.eq($$("#toast-stack .toast").length, 0, `and nothing is said (${text("#toast-stack")})`);
     },
     /** Cancel runs nothing, says nothing, and files nothing. */
     "cancelling-the-stash-question-runs-nothing-and-says-nothing": async (f) => {

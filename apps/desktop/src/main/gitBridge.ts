@@ -22,19 +22,29 @@ import { computeGraphLayout } from "@gitstudio/engine/graph/layout";
 import type { GraphInputCommit } from "@gitstudio/engine/graph/layout";
 import { computeHunks, applySelectedChanges } from "@gitstudio/engine/staging/applyLineChanges";
 import { selectionTakes, type LineRange } from "@gitstudio/engine/staging/applyLineChanges";
+import { computeChangeBlocks } from "@gitstudio/engine/staging/blockStaging";
 import { toOriginalSelection } from "@gitstudio/engine/staging/selectionStaging";
 import { buildWireRows, wireRefs } from "@gitstudio/host-bridge/graphWire";
+import { combinedChanges } from "@gitstudio/git-service/combinedChanges";
 import { commitBlockerMessage } from "@gitstudio/git-service/StagingProvider";
 import { stashBlockerMessage } from "@gitstudio/git-service/StashProvider";
 import { restoreStash, stashStack, type StashPlace } from "@gitstudio/git-service/stashRestore";
 import { optionLikeCheckout, planRefCheckout, refShortName } from "@gitstudio/git-service/checkoutRef";
 import { checkedOutElsewhere, checkedOutElsewhereMessage } from "@gitstudio/git-service/branchElsewhere";
+import {
+  isMergeIntoRefusal,
+  mergeIntoQuestion,
+  planMergeInto,
+  runMergeIntoFastForward,
+  undoMergeIntoFastForward,
+} from "@gitstudio/git-service/mergeInto";
 import { branchNameOf, remoteBranchOf } from "@gitstudio/git-service/BranchOps";
 import { headBranchName } from "@gitstudio/git-service/RefProvider";
+import { fetchPrBranch, isSafeBranchName, isSafeRemoteName } from "@gitstudio/git-service/prBranch";
 import { listUnstagedHunks, stageHunks } from "@gitstudio/git-service/hunkStaging";
 import { setBlockStaged } from "@gitstudio/git-service/blockStaging";
 import { unresolvedConflictsMessage } from "@gitstudio/git-service/ConflictProvider";
-import { stoppedIn } from "@gitstudio/git-service/stoppedOperation";
+import { operationInTheWayMessage, pick, stoppedIn } from "@gitstudio/git-service/stoppedOperation";
 import { applyManyArgs, mergesAmong, orderCommits } from "@gitstudio/git-service/multiCommit";
 import { headBranch } from "@gitstudio/git-service/refRestore";
 import { applyManyMessage } from "@gitstudio/engine/rebase/many";
@@ -42,6 +52,7 @@ import { selectedCommits } from "@gitstudio/host-bridge/graphSelection";
 import {
   pullBlockedMessage,
   pullDetachedMessage,
+  pullSeveralUpstreamsMessage,
   pullStoppedMessage,
   pushUnseenMessage,
 } from "@gitstudio/git-service/SyncOps";
@@ -61,6 +72,9 @@ import type {
   BranchResetRequest,
   BranchResetResult,
   BranchResetUndoRequest,
+  MergeIntoPlanResult,
+  MergeIntoRequest,
+  MergeIntoUndoRequest,
   ChangedFile,
   CommitActionRequest,
   CommitActionResult,
@@ -113,7 +127,7 @@ import {
   refListSignature,
   sameRefFilter,
 } from "@gitstudio/host-bridge/graphRefFilter";
-import type { CommitFileChange } from "@gitstudio/host-bridge/git";
+import type { CombinedChanges, CommitFileChange } from "@gitstudio/host-bridge/git";
 import type { RepoStore } from "./repoStore";
 import { planBranchReset, resetBranchToUpstream, undoBranchReset } from "./branchReset";
 
@@ -163,6 +177,12 @@ export function safeArg(v: unknown): v is string {
  */
 export function safePath(v: unknown): v is string {
   return typeof v === "string" && v.length > 0 && !v.includes("\0");
+}
+
+/** A full commit id, as rev-parse prints it — the only revision a
+ *  fast-forward (or its undo) hands `update-ref` from the renderer. */
+function safeSha(v: unknown): v is string {
+  return typeof v === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(v);
 }
 
 /** "1 commit" / "3 commits" — the main process has no renderer helpers. */
@@ -561,9 +581,10 @@ export class GitBridge {
     const allRows = buildWireRows({
       rows: layout.rows,
       records: g.records,
-      // Chips follow the filter: a ref the graph is not walked from draws no
-      // chip — the current branch included, unless it is ticked.
-      // commit:details keeps reading the full map — it describes the commit.
+      // Branch chips follow the filter: a branch the graph is not walked from
+      // draws no chip — the current one included, unless it is ticked. A tag
+      // on a drawn commit always does (#159). commit:details keeps reading
+      // the full map — it describes the commit.
       refsBySha: chipRefsUnderFilter(g.refsBySha, g.walk.refs),
     });
 
@@ -624,10 +645,11 @@ export class GitBridge {
     const page: GraphInputCommit[] = [];
     if (!g.currentHeadSha && !g.refsListed) {
       // Nothing to walk: no ref, and HEAD names no commit — a freshly `git
-      // init`ed repository. The walk passes a literal HEAD, which git refuses
-      // there ("ambiguous argument 'HEAD'"), and that rejection painted
-      // "Couldn't load history" + Retry over a repository that simply has no
-      // commits yet. An empty page is what draws its "No commits yet" tile.
+      // init`ed repository. An empty page is what draws its "No commits yet"
+      // tile, without spawning a walk that can only come back empty. An
+      // unborn HEAD WITH refs beside it (an orphan branch, an init + fetch) is
+      // walked: the walk skips a HEAD that names nothing (LogProvider,
+      // crash report #97) and shows the branches that do.
       return page;
     }
     for await (const commit of ctx.log.streamCommits({
@@ -1337,12 +1359,31 @@ export class GitBridge {
       // An explicit ALLOW-LIST, not `:!` exclusions: verified against real git,
       // `add -A -- . ':!path'` stages the excluded path anyway, so the exclusion
       // would have been silent and this guard would have done nothing at all.
+      //
+      // And only paths with something LEFT to stage — a row with an unstaged
+      // half (`staged: false`: a worktree edit, an untracked file, a resolved
+      // conflict). A path whose change is already wholly in the index is
+      // nothing to add, and one of them is not a pathspec git can match at
+      // all: a staged deletion ("D ") is in neither the index nor the
+      // worktree. A merge stages exactly that for every file the other side
+      // deleted, so "Stage all" over any conflict whose merge also deleted a
+      // file died with "fatal: pathspec '<file>' did not match any files"
+      // (git exits 128 and stages NOTHING) — and filed it as a crash.
+      //
+      // `--literal-pathspecs`: these are file names, not patterns. A name
+      // with `*` or `[…]` in it would otherwise also match its neighbours —
+      // a held-back file among them — and one starting with `:` reads as
+      // pathspec magic.
       const hold = new Set(unresolved);
-      const allow = [...new Set(parsePorcelainStatus(st.stdout).map((f) => f.path))].filter(
-        (p) => !hold.has(p),
-      );
+      const allow = [
+        ...new Set(
+          parsePorcelainStatus(st.stdout)
+            .filter((f) => !f.staged)
+            .map((f) => f.path),
+        ),
+      ].filter((p) => !hold.has(p));
       if (allow.length > 0) {
-        const add = await ctx.process.run(["add", "-A", "--", ...allow]);
+        const add = await ctx.process.run(["--literal-pathspecs", "add", "-A", "--", ...allow]);
         if (add.code !== 0) return add;
       }
       // Two different reasons to hold a file back, needing two different things
@@ -1882,6 +1923,17 @@ export class GitBridge {
     return { commits, files, ahead, behind, commitsTruncated: ahead > commits.length };
   }
 
+  /**
+   * The files several selected commits changed, as one change (#161): the
+   * "N commits selected" summary's Files list. Its rows open through
+   * compareFileDiff, two-dot, between the revisions each one names.
+   */
+  async commitsFiles(req: { shas: string[] }): Promise<CombinedChanges> {
+    const ctx = this.ctx();
+    if (!ctx) return { kind: "pieces", files: [] };
+    return combinedChanges(ctx.process, selectedCommits(req?.shas));
+  }
+
   async compareFileDiff(req: {
     base: string;
     head: string;
@@ -2257,7 +2309,43 @@ export class GitBridge {
     let stopped: PullStopInfo | undefined;
     let blocked: PullBlockInfo | undefined;
     let dirty: PullDirtyInfo | undefined;
+    let noUpstream = false;
     const r = await this.staged(async (ctx) => {
+      // A branch that tracks nothing has nothing to pull from. git's answer is
+      // terminal advice — "There is no tracking information for the current
+      // branch… git pull <remote> <branch>… git branch --set-upstream-to=" —
+      // which reached the user in red and the crash tracker as "Pull". The
+      // top bar offers Publish rather than Pull for such a branch, but ⌘K's
+      // Pull is always there, and a widget painted before the upstream went
+      // away is still showing Pull. So it is asked here, before git runs, and
+      // said as the state it is; `noUpstream` lets the renderer offer Publish.
+      //
+      // By the tracking CONFIG, not `@{u}`: a branch whose remote branch was
+      // deleted still has `branch.<name>.merge`, and that is a different
+      // answer (the upstream is gone) that this sentence would get wrong.
+      // Only on a branch (a detached HEAD has its own sentence, below), and
+      // only with nothing stopped: a paused merge or rebase is what is in the
+      // way then, and the door below says so. Not on a Stash & Retry either:
+      // that is the second press of a pull this already let through, and the
+      // door's own refusals (another repository open now) come first there.
+      const head = await ctx.process.run(["symbolic-ref", "-q", "HEAD"]);
+      const full = head.code === 0 ? head.stdout.trim() : "";
+      if (opts?.stashFirst === undefined && full.startsWith("refs/heads/")) {
+        const name = full.slice("refs/heads/".length);
+        const merge = await ctx.process.run(["config", "--get", `branch.${name}.merge`]);
+        if (merge.code === 1 && !(await stoppedIn(ctx.process))) {
+          noUpstream = true;
+          return {
+            ok: false,
+            changed: false,
+            expected: true,
+            message: l10n.t(
+              "'{0}' has no upstream branch, so there is nothing to pull from. Publish it to start tracking a remote branch, or choose one with Set upstream… in Branches.",
+              name,
+            ),
+          };
+        }
+      }
       // Through the one door for commands that apply commits (main/inTheWay.ts):
       // the user's uncommitted work in the pull's way answers which files,
       // `expected`, and the renderer offers Stash & Retry — which sends this
@@ -2300,6 +2388,12 @@ export class GitBridge {
       if (out.detached) {
         return { ok: false, changed: false, expected: true, message: pullDetachedMessage(), ...note };
       }
+      // The branch's config names several branches to pull, and git refused
+      // to bring in more than one — the user's config, said with where to
+      // choose one (report: "Cannot fast-forward to multiple branches").
+      if (out.severalUpstreams) {
+        return { ok: false, changed: false, expected: true, message: pullSeveralUpstreamsMessage(out.severalUpstreams), ...note };
+      }
       // The user's uncommitted work in the way (a rebase needs a clean tree, a
       // merge will not overwrite an edit it brings changes to) never gets
       // here: the door answered it above, naming the files — it used to be
@@ -2320,6 +2414,7 @@ export class GitBridge {
         ...note,
       };
     });
+    if (noUpstream) return { ...r, noUpstream: true };
     if (stopped) return { ...r, stopped };
     if (blocked) return { ...r, blocked };
     if (dirty) return { ...r, dirty };
@@ -2336,7 +2431,44 @@ export class GitBridge {
     opts: { setUpstream?: boolean; force?: boolean } | undefined,
   ): Promise<PushActionResult> {
     let pullFirst = false;
+    let detached = false;
     const r = await this.staged(async (ctx) => {
+      // HEAD on no branch: a commit or a tag checked out. Every push door ends
+      // up here with nothing to name — the top bar's Push, ⌘K's Push, and
+      // Commit & Push, which asks for `setUpstream` because a detached HEAD
+      // has no upstream either — and SyncOps.push, finding no branch to
+      // resolve, fell through to a bare `git push`. git's answer is terminal
+      // advice ("You are not currently on a branch. To push the history
+      // leading to the current (detached HEAD) state now, use git push origin
+      // HEAD:<name-of-remote-branch>"), which reached the user in red and the
+      // crash tracker as "Push". It is the user's state, not a failure: said
+      // in the app's words, before git runs, and `detached` lets the renderer
+      // offer what is actually the way on — a branch here (createBranchFlow).
+      //
+      // Exit 1 from `symbolic-ref -q` is "detached" and nothing else (the
+      // test SyncOps.pull makes for the same state). A stopped REBASE
+      // detaches HEAD too, and there the way on is to finish it, not to put a
+      // new branch in the middle of it — so that one is said as the stop.
+      if ((await ctx.process.run(["symbolic-ref", "-q", "HEAD"])).code === 1) {
+        const stop = await stoppedIn(ctx.process);
+        if (stop?.operation === "rebase") {
+          return {
+            ok: false,
+            changed: false,
+            expected: true,
+            message: operationInTheWayMessage({ kind: "push", ...pick(stop) }),
+          };
+        }
+        detached = true;
+        return {
+          ok: false,
+          changed: false,
+          expected: true,
+          message: l10n.t(
+            "You're not on a branch — HEAD is detached, so there is no branch to push. Create a branch here, then push it.",
+          ),
+        };
+      }
       // A force push is offered for ONE situation: we rewrote commits the
       // remote already has (an amend, a rebase), so a plain push is refused.
       // The same refusal comes back when somebody ELSE pushed — and once their
@@ -2366,6 +2498,7 @@ export class GitBridge {
       }
       return pushed;
     });
+    if (detached) return { ...r, detached: true };
     return pullFirst ? { ...r, pullFirst: true } : r;
   }
 
@@ -2431,6 +2564,108 @@ export class GitBridge {
     return this.serialize(() => undoBranchReset(ctx, name, req));
   }
 
+  // ── Merge a branch into ANY local branch (#173) — see git-service's mergeInto.ts ──
+
+  /**
+   * What merging `source` (a branch, a remote branch or a tag) into the local
+   * branch `target` would be, with the words to say or ask. Reads only: the
+   * renderer then runs the merge-into-current door, branch:mergeInto, or the
+   * checkout door and the merge door, by the plan's kind.
+   */
+  async branchMergeIntoPlan(req: { source: string; target: string }): Promise<MergeIntoPlanResult> {
+    const ctx = this.ctx();
+    if (!ctx) return { ok: false, expected: true, message: l10n.t("No repository open.") };
+    if (!isFullRef(req?.source, ["heads", "remotes", "tags"]) || !localBranchOf(req?.target)) {
+      return { ok: false, message: l10n.t("Couldn't tell which branch to {0} — refresh and try again.", "merge into") };
+    }
+    const p = await planMergeInto(ctx.process, req.source, req.target);
+    if (isMergeIntoRefusal(p)) return { ok: false, expected: true, message: p.refused };
+    const q = mergeIntoQuestion(p);
+    const message =
+      p.kind === "elsewhere" && p.where
+        ? checkedOutElsewhereMessage(p.targetName, p.where, "checkout", !existsSync(p.where))
+        : q?.message;
+    return {
+      ok: true,
+      plan: {
+        kind: p.kind,
+        source: p.source,
+        sourceName: p.sourceName,
+        target: p.target,
+        targetName: p.targetName,
+        from: p.targetSha,
+        to: p.sourceSha,
+        head: p.head,
+        ...(q?.kind === "confirm" ? { title: q.title, confirmLabel: q.confirmLabel } : {}),
+        ...(message ? { message } : {}),
+      },
+    };
+  }
+
+  /**
+   * Fast-forward a local branch that is not checked out to the source, as
+   * planned: only while the target is still at `from` and the source still
+   * names `to` — `update-ref <to> <from>`, a compare-and-swap. No checkout;
+   * the working tree is never touched.
+   */
+  async branchMergeInto(req: MergeIntoRequest): Promise<CommitActionResult> {
+    const ctx = this.ctx();
+    if (!ctx) return { ok: false, changed: false, expected: true, message: l10n.t("No repository open.") };
+    if (!isFullRef(req?.source, ["heads", "remotes", "tags"]) || !localBranchOf(req?.target)) return notABranch("merge into");
+    if (!safeSha(req.from) || !safeSha(req.to)) return unsafeRefResult();
+    // The plan was read in ONE repository; a fast-forward that arrives after
+    // a switch would move a branch of the same name somewhere else.
+    if (!sameRoot(req.root, ctx.root)) {
+      return { ok: false, changed: false, expected: true, message: l10n.t("Another repository is open now — nothing was changed.") };
+    }
+    return this.serialize(async () => {
+      const p = await planMergeInto(ctx.process, req.source, req.target);
+      if (isMergeIntoRefusal(p)) return { ok: false, changed: false, expected: true, message: p.refused };
+      // The target as the question saw it is the run's own check (it names
+      // where the target is now); a source that moved, or a fast-forward that
+      // is one no longer, is refused here.
+      if (p.targetSha === req.from && p.kind !== "fast-forward") {
+        // The target did not move, yet it is a fast-forward no longer: it was
+        // checked out (here or in another worktree) while the question was up.
+        return {
+          ok: false,
+          changed: false,
+          expected: true,
+          message: l10n.t("Which branch is checked out changed while you were being asked. Nothing was merged — try again."),
+        };
+      }
+      if (p.targetSha === req.from && p.sourceSha !== req.to) {
+        return {
+          ok: false,
+          changed: false,
+          expected: true,
+          message: l10n.t("'{0}' moved while you were being asked. Nothing was merged — try again.", p.sourceName),
+        };
+      }
+      const r = await runMergeIntoFastForward(ctx.process, { ...p, targetSha: req.from, sourceSha: req.to });
+      if (r.refused) return { ok: false, changed: false, expected: true, message: r.refused };
+      if (!r.ok) return { ok: false, changed: false, message: r.stderr.trim() || l10n.t("The operation failed.") };
+      return { ok: true, changed: true };
+    });
+  }
+
+  /** Put a fast-forward back — only while the branch is where it left it. */
+  async branchMergeIntoUndo(req: MergeIntoUndoRequest): Promise<CommitActionResult> {
+    const ctx = this.ctx();
+    if (!ctx) return { ok: false, changed: false, expected: true, message: l10n.t("No repository open.") };
+    if (!localBranchOf(req?.fullName)) return notABranch("put back");
+    if (!safeSha(req.was) || !safeSha(req.now)) return unsafeRefResult();
+    if (!sameRoot(req.root, ctx.root)) {
+      return { ok: false, changed: false, expected: true, message: l10n.t("Another repository is open now — nothing was changed.") };
+    }
+    return this.serialize(async () => {
+      const r = await undoMergeIntoFastForward(ctx.process, req.fullName, req.was, req.now);
+      if (r.refused) return { ok: false, changed: false, expected: true, message: r.refused };
+      if (!r.ok) return { ok: false, changed: false, message: r.stderr.trim() || l10n.t("The operation failed.") };
+      return { ok: true, changed: true };
+    });
+  }
+
   /**
    * Push a SPECIFIC branch, publishing it when it has no upstream yet. The
    * Branches view previously had no push at all — only the top-bar widget could
@@ -2477,9 +2712,14 @@ export class GitBridge {
       const remote =
         names.find((n) => n === "origin") ?? (names.length === 1 ? names[0] : undefined);
       if (!remote) {
+        // The repository's state, said in the app's own words — so `expected`,
+        // never git's stderr. Returned as stderr it was filed as a crash of
+        // "Push branch" (report #87), and in every language the sentence is
+        // translated into (#102): no classifier can match our own words.
         return {
           ok: false,
-          stderr:
+          expected: true,
+          message:
             names.length === 0
               ? l10n.t("No remote is configured, so '{0}' can't be published.", name)
               : l10n.t("Several remotes are configured — publish '{0}' from the branch's Set upstream… action.", name),
@@ -3158,6 +3398,10 @@ export class GitBridge {
     if ((req.action === "cherry-pick" || req.action === "revert") && Array.isArray(req.shas) && req.shas.length > 1) {
       return this.applyMany(ctx, req.action, req);
     }
+    const refused = await commitActionRefusal(ctx, req);
+    if (refused) {
+      return refused;
+    }
     const args = actionArgs(req);
     if (!args) {
       // copy-sha is handled entirely in the renderer; nothing to run here.
@@ -3194,6 +3438,22 @@ export class GitBridge {
           const conflicts = await this.conflictExplains(ctx);
           if (conflicts) {
             return { ok: false, changed: !!note, expected: true, message: conflicts, ...withNote };
+          }
+          // Paused, not failed: the pick or revert stopped to ask the user,
+          // with nothing unmerged — most often a commit already on this
+          // branch ("The previous cherry-pick is now empty…"), which filed a
+          // crash report on every press (report #94). Read from git's own
+          // state, never its words: the door refuses these over any stop that
+          // is not a rebase's, so a stopped pick here is the one this ran.
+          // staged() matched the sentence, and this path never went through it.
+          if (op && (op.kind === "cherry-pick" || op.kind === "revert") && (await stoppedIn(ctx.process))?.operation === op.kind) {
+            return {
+              ok: false,
+              changed: true,
+              expected: true,
+              message: stderr || stdout || l10n.t("The operation failed."),
+              ...withNote,
+            };
           }
           return {
             ok: false,
@@ -3307,7 +3567,9 @@ export class GitBridge {
   // "cannot rebase: You have unstaged changes" in red, and file it.
 
   async branchMerge(req: { fullName: string; noFf?: boolean; stashFirst?: string }): Promise<CommitActionResult> {
-    if (!isFullRef(req.fullName, ["heads", "remotes"])) return notABranch("merge");
+    // A tag merges too (issue #141), as in the extension: git names it
+    // itself ("Merge tag 'v1'"), with the tag's message for an annotated one.
+    if (!isFullRef(req.fullName, ["heads", "remotes", "tags"])) return notABranch("merge");
     const fullName = req.fullName;
     return this.staged(async (ctx) => {
       // The argv BranchOps.merge runs — which records "Merge branch
@@ -3343,7 +3605,78 @@ export class GitBridge {
     const name = localBranchOf(req.fullName);
     if (!name) return notABranch("set the upstream of");
     if (!safeArg(req.upstream)) return unsafeRefResult();
-    return this.staged((ctx) => ctx.branches.setUpstream(name, req.upstream));
+    return this.staged(async (ctx) => {
+      // `--set-upstream-to` only takes a ref this repository already HAS. Set
+      // upstream… is a typed name ("origin/<branch>" is the prompt's hint), and
+      // the branch someone means is very often one that exists on the remote
+      // and has not been fetched yet — a colleague just pushed it. git refused
+      // that with "fatal: the requested upstream branch '…' does not exist" and
+      // six lines of hints, in red, and the crash tracker filed it as "Branch
+      // setUpstream". git's own hint is the fix: fetch it first. So a name
+      // that resolves to nothing here, but reads as <remote>/<branch> for a
+      // remote this repository has, is fetched into its remote-tracking ref
+      // (fetchPrBranch: the one ref git's own fetch keeps for it) and then set
+      // — and one the remote does not have either is said as that, expected.
+      const known = await ctx.process.run(["rev-parse", "--verify", "--quiet", `${req.upstream}^{commit}`]);
+      if (known.code !== 0) {
+        const refused = await this.fetchUpstreamFirst(ctx, req.upstream);
+        if (refused) return refused;
+      }
+      return ctx.branches.setUpstream(name, req.upstream);
+    });
+  }
+
+  /**
+   * Fetch `<remote>/<branch>` (or `refs/remotes/<remote>/<branch>`) so it can
+   * be set as an upstream — undefined once it is here, or the answer to give
+   * when it cannot be. The remote is matched against the repository's own,
+   * LONGEST first: a remote may have a slash in its name ("team/eu"), and so
+   * may a branch ("feature/x"), so splitting on the first slash guesses.
+   */
+  private async fetchUpstreamFirst(
+    ctx: GitContext,
+    upstream: string,
+  ): Promise<{ ok: false; changed: false; expected?: true; message: string } | undefined> {
+    const spelled = upstream.startsWith("refs/remotes/") ? upstream.slice("refs/remotes/".length) : upstream;
+    const remotes = (await ctx.remotes.list()).map((r) => r.name).sort((a, b) => b.length - a.length);
+    const remote = remotes.find((r) => spelled.startsWith(`${r}/`) && spelled.length > r.length + 1);
+    if (!remote) {
+      return {
+        ok: false,
+        changed: false,
+        expected: true,
+        message: l10n.t(
+          "There is no remote branch called {0}. Name one as remote/branch — origin/main, for example.",
+          upstream,
+        ),
+      };
+    }
+    const branch = spelled.slice(remote.length + 1);
+    // A remote name git takes but fetchPrBranch's stricter rule does not:
+    // nothing to guess about, so git answers as it did before.
+    if (!isSafeRemoteName(remote)) return undefined;
+    // The branch half is TYPED, so a name git would never take is the user's
+    // input, not our defect — said before anything runs.
+    if (!isSafeBranchName(branch)) {
+      return { ok: false, changed: false, expected: true, message: l10n.t("\"{0}\" isn't a branch name git takes.", branch) };
+    }
+    const fetched = await fetchPrBranch(ctx.process, { remote, headRef: branch });
+    if ("sha" in fetched) return undefined;
+    if (fetched.gone) {
+      return {
+        ok: false,
+        changed: false,
+        expected: true,
+        message: l10n.t(
+          "{0} has no branch called '{1}'. Push the branch to publish it there, or pick a branch {0} has.",
+          remote,
+          branch,
+        ),
+      };
+    }
+    // The fetch itself failed — the network, credentials, a name git would not
+    // take. git's words, reported as any fetch's are (remoteOutcome decides).
+    return { ok: false, changed: false, message: fetched.error };
   }
 
   async branchDeleteRemote(
@@ -3620,11 +3953,14 @@ export class GitBridge {
         const out = await run(root, this.repos.runnerOptions());
         if (out.status === "done") return { ok: true, changed: true };
         // A stop is not a failure — the rebase is still live and the view says
-        // so. `expected` keeps it out of the crash reporter.
+        // so. `expected` keeps it out of the crash reporter. So does a
+        // refusal the runner marks expected: a Continue or Skip pressed after
+        // the rebase ended elsewhere (`gone`) is a stale banner, not a defect,
+        // and `changed` has the views read the state again.
         return {
           ok: false,
           changed: true,
-          expected: out.status === "stopped",
+          expected: out.status === "stopped" || (out.status === "failed" && !!out.expected),
           message: out.message ?? (out.status === "stopped" ? l10n.t("Rebase paused.") : l10n.t("Rebase failed.")),
         };
       } catch (err) {
@@ -3706,9 +4042,11 @@ export class GitBridge {
         const names = (await ctx.remotes.list()).map((r) => r.name);
         remote = names.find((n) => n === "origin") ?? (names.length === 1 ? names[0] : undefined);
         if (!remote) {
+          // The repository's state, in our words: `expected` (see branchPush).
           return {
             ok: false,
-            stderr:
+            expected: true,
+            message:
               names.length === 0
                 ? l10n.t("No remote is configured, so '{0}' can't be pushed.", req.name)
                 : l10n.t("Several remotes are configured — name the one to push '{0}' to.", req.name),
@@ -3798,13 +4136,11 @@ export class GitBridge {
         let selection = ranges;
         if (req.reverse) {
           selection = toOriginalSelection(ranges, computeHunks(original, (await readWorking(ctx, rel)).text));
-          if (!selection.length) {
-            return { ok: false, changed: false, message: l10n.t("Nothing to apply in the selection.") };
-          }
+          if (!selection.length) return nothingToApply(ctx, rel, ranges, true);
         }
         const sideOf = (h: (typeof hunks)[number]): LineRange => (req.reverse ? h.original : h.modified);
         const selected = hunks.filter((h) => selection.some((r) => selectionTakes(sideOf(h), r)));
-        if (!selected.length) return { ok: false, changed: false, message: l10n.t("Nothing to apply in the selection.") };
+        if (!selected.length) return nothingToApply(ctx, rel, ranges, !!req.reverse);
         const content = applySelectedChanges(original, modified, selected.map((h) => h.modified));
         // …and report what actually happened. This discarded stageContent's
         // result and answered ok:true unconditionally, so a write that failed
@@ -4011,6 +4347,51 @@ export class GitBridge {
   }
 }
 
+/**
+ * Why a line stage or unstage found nothing in the selection — and whether
+ * that is the user's situation or ours.
+ *
+ * "Nothing to apply in the selection." was kept reporting on purpose: it was
+ * once the symptom of a real bug (the selection matched against the wrong
+ * side of the diff, for a line plainly on screen — see stageLines). It fired
+ * again (two reports, 2.7.0), and nothing could tell a recurrence from the
+ * ordinary case of a selection that holds no change: lines selected in the
+ * unchanged part of the file, or a change that is already staged (or, to
+ * unstage, not staged at all). Those are now said as what they are, and
+ * `expected`. The original sentence — and its report — is left for the one
+ * case that should not happen: the selection is on a change the diff on
+ * screen shows (HEAD ↔ working tree) that is still there to stage or unstage.
+ */
+async function nothingToApply(
+  ctx: GitContext,
+  rel: string,
+  selection: LineRange[],
+  reverse: boolean,
+): Promise<{ ok: false; changed: false; expected?: true; message: string }> {
+  try {
+    const head = await headSideName(ctx, rel).then((name) => (name ? ctx.staging.headContent(name) : ""));
+    const working = (await readWorking(ctx, rel)).text;
+    const index = await ctx.staging.indexContent(rel);
+    // The changes on screen (HEAD ↔ working tree, in the working-tree numbers
+    // the selection arrives in), each with how much of it the index holds.
+    const touched = computeChangeBlocks(head, index, working).filter((b) =>
+      selection.some((r) => selectionTakes(b.working, r)),
+    );
+    if (!touched.length) {
+      return { ok: false, changed: false, expected: true, message: l10n.t("The selected lines have no changes.") };
+    }
+    if (!reverse && touched.every((b) => b.state === "staged")) {
+      return { ok: false, changed: false, expected: true, message: l10n.t("The selected changes are already staged.") };
+    }
+    if (reverse && touched.every((b) => b.state === "unstaged")) {
+      return { ok: false, changed: false, expected: true, message: l10n.t("Nothing in the selection is staged.") };
+    }
+  } catch {
+    // Fall through to the sentence that reports: better a report than a guess.
+  }
+  return { ok: false, changed: false, message: l10n.t("Nothing to apply in the selection.") };
+}
+
 /** 1-based line numbers whose preceding EDGE a selection reached, as the empty
  *  0-based ranges the engine reads as boundaries (selectionTakes). */
 function boundariesToRanges(boundaries: number[] | undefined): LineRange[] {
@@ -4169,15 +4550,101 @@ function stashRequest(req: unknown): { ref: unknown; stashFirst?: unknown } {
   return { ref: undefined };
 }
 
+/**
+ * A commit action git would refuse for a reason that is the commit's, said
+ * before git runs — `expected`, so it is never crash-reported. Undefined when
+ * the action may go ahead.
+ *
+ *   · Tag / branch on a commit the object store does not have. `git tag
+ *     <name> <full sha>` never reads the object and fails writing the ref
+ *     ("trying to write ref … with nonexistent object"); a graph row can name
+ *     such a commit while the view is out of date. `^{commit}` makes git read
+ *     it: a bare full sha "verifies" without that.
+ *   · Cherry-pick / revert of ONE merge commit sent without `mainline`. git
+ *     refuses without `-m` ("is a merge but no -m option was given"), so the
+ *     answer carries the merge's parents (`mergeSides`) and the renderer asks
+ *     which side, as the extension does, then sends the request again with
+ *     `mainline`. git's way is in `message` too, for a door that cannot ask.
+ *     A `mainline` that is not one of the merge's parents is refused here.
+ */
+async function commitActionRefusal(ctx: GitContext, req: CommitActionRequest): Promise<CommitActionResult | undefined> {
+  const short = req.sha.slice(0, 7);
+  if (req.action === "tag" || req.action === "branch") {
+    const r = await ctx.process.run(["rev-parse", "--verify", "--quiet", `${req.sha}^{commit}`]);
+    if (r.code === 0 && r.stdout.trim()) return undefined;
+    return {
+      ok: false,
+      changed: true,
+      expected: true,
+      message: l10n.t(
+        "Commit {0} isn't in this repository's local history — the view may be out of date, or the commit exists only on a remote. Refresh or fetch, then try again.",
+        short,
+      ),
+    };
+  }
+  if (req.action === "cherry-pick" || req.action === "revert") {
+    const merges = await mergesAmong(ctx.process, [req.sha]);
+    if (!merges || merges.length === 0) return undefined; // an unreadable commit: git's own words
+    const parents = await parentsOf(ctx, req.sha);
+    if (req.mainline !== undefined) {
+      if (Number.isInteger(req.mainline) && req.mainline >= 1 && req.mainline <= parents.length) return undefined;
+      // Never guessed at: taking a merge against the wrong parent applies, or
+      // undoes, the other side's work. The renderer only offers real parents.
+      return {
+        ok: false,
+        changed: false,
+        message: l10n.t("{0} has no parent {1} to take the merge against.", short, String(req.mainline)),
+      };
+    }
+    return {
+      ok: false,
+      changed: false,
+      expected: true,
+      mergeSides: { parents },
+      message:
+        req.action === "cherry-pick"
+          ? l10n.t("{0} is a merge commit, and cherry-picking a merge needs the side to apply. From a terminal, git cherry-pick -m 1 {0} applies the changes that were merged in.", short)
+          : l10n.t("{0} is a merge commit, and reverting a merge needs the side to keep. From a terminal, git revert -m 1 {0} keeps the branch it was merged into.", short),
+    };
+  }
+  return undefined;
+}
+
+/**
+ * A merge commit's parents in git's order (parent 1 first), each with its
+ * subject — what the side question shows. Unreadable parents come back
+ * without a subject rather than failing the question.
+ */
+async function parentsOf(ctx: GitContext, sha: string): Promise<Array<{ sha: string; subject: string }>> {
+  const r = await ctx.process.run(["rev-list", "--parents", "-n", "1", sha]);
+  const shas = r.code === 0 ? r.stdout.trim().split(/\s+/).slice(1) : [];
+  if (shas.length === 0) return [];
+  const log = await ctx.process.run(["log", "--no-walk=unsorted", "--format=%H%x00%s", ...shas]);
+  const subjects = new Map<string, string>();
+  if (log.code === 0) {
+    for (const line of log.stdout.split("\n")) {
+      const [full, subject] = line.split("\0");
+      if (full) subjects.set(full.trim(), (subject ?? "").trim());
+    }
+  }
+  return shas.map((p) => ({ sha: p, subject: subjects.get(p) ?? "" }));
+}
+
+/** `-m <n>` for a merge's cherry-pick or revert, once the side is known. */
+function mainlineArgs(req: CommitActionRequest): string[] {
+  return req.mainline !== undefined ? ["-m", String(req.mainline)] : [];
+}
+
 /** The commit-applying actions of commit:action, as the one door runs them. */
 function applyOpFor(req: CommitActionRequest, args: string[]): ApplyOp | undefined {
+  const mainline = req.mainline !== undefined ? { mainline: req.mainline } : {};
   switch (req.action) {
     case "checkout":
       return checkoutOp(args);
     case "cherry-pick":
-      return { kind: "cherry-pick", commit: req.sha, args };
+      return { kind: "cherry-pick", commit: req.sha, ...mainline, args };
     case "revert":
-      return { kind: "revert", commit: req.sha, args };
+      return { kind: "revert", commit: req.sha, ...mainline, args };
     default:
       return undefined;
   }
@@ -4193,9 +4660,9 @@ function actionArgs(req: CommitActionRequest): string[] | undefined {
     case "tag":
       return req.name ? ["tag", req.name, req.sha] : undefined;
     case "cherry-pick":
-      return ["cherry-pick", req.sha];
+      return ["cherry-pick", ...mainlineArgs(req), req.sha];
     case "revert":
-      return ["revert", "--no-edit", req.sha];
+      return ["revert", "--no-edit", ...mainlineArgs(req), req.sha];
     case "reset-soft":
       return ["reset", "--soft", req.sha];
     case "reset-mixed":

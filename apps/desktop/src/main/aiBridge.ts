@@ -16,6 +16,7 @@
 // of keys written by the old scheme.
 
 import { app } from "electron";
+import { netFetch } from "./netFetch";
 import * as l10n from "@vscode/l10n";
 import { readFile, writeFile, mkdir, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -32,8 +33,10 @@ import {
   generatePrDescription,
   explainDiff,
   isConnectionUsable,
+  isUserEdited,
   knownModels,
   makeProvider,
+  migrateRetiredModels,
   pickConnection,
   resolveModelId,
   reviewDiff,
@@ -49,7 +52,8 @@ import {
 } from "@gitstudio/ai/index";
 import { createGitToolHost } from "@gitstudio/git-service/index";
 import { mcpInfo, installMcp } from "./mcpConfig";
-import { CliProvider, cliSpecFor, detectCli, withThinking } from "./cliProvider";
+import { CliProvider, cliSpecFor, detectCli, recentTurns, withThinking } from "./cliProvider";
+import { isExpectedError } from "./expectedError";
 import { ConversationStore, type ChatSession } from "./assistantSessions";
 import type { RepoStore } from "./repoStore";
 import type {
@@ -130,6 +134,15 @@ export class AiBridge {
       }
     } catch {
       // No settings yet — start empty.
+    }
+    // A connection keeps the models it was made with, so a default its
+    // provider has since retired would 404 for that user forever.
+    let migrated = false;
+    for (const conn of this.settings.connections) {
+      if (conn && typeof conn === "object" && migrateRetiredModels(conn)) migrated = true;
+    }
+    if (migrated) {
+      await this.persist();
     }
   }
 
@@ -302,7 +315,7 @@ export class AiBridge {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
     try {
-      const res = await fetch(url, { headers, signal: ctrl.signal });
+      const res = await netFetch(url, { headers, signal: ctrl.signal });
       if (!res.ok) return [];
       const json = (await res.json()) as {
         data?: Array<{ id?: string; name?: string }>;
@@ -410,32 +423,43 @@ export class AiBridge {
       if (!spec) {
         return { ok: false, message: l10n.t("Unknown local CLI.") };
       }
-      const { ok, version } = await detectCli(spec.command);
+      const { ok, version, reason } = await detectCli(spec.command, spec.install);
       this.cliDetect.set(conn.preset, ok);
-      return ok
-        ? {
-            ok: true,
-            message: version
-              ? l10n.t("Found `{0}` ({1}).", spec.command, version)
-              : l10n.t("Found `{0}`.", spec.command),
-          }
-        : {
-            ok: false,
-            expected: true,
-            message: l10n.t("`{0}` isn't installed or not on PATH. {1}", spec.command, spec.install),
-          };
+      if (ok) {
+        return {
+          ok: true,
+          message: version ? l10n.t("Found `{0}` ({1}).", spec.command, version) : l10n.t("Found `{0}`.", spec.command),
+        };
+      }
+      // What stopped it, as a real run would hit it — a launcher whose Node is
+      // missing is not "isn't installed", and one GitStudio cannot start is
+      // ours to hear about. A CLI that was found and whose --version failed
+      // keeps the old answer.
+      if (reason) {
+        return { ok: false, message: reason.message, ...(isExpectedError(reason) ? { expected: true } : {}) };
+      }
+      return {
+        ok: false,
+        expected: true,
+        message: l10n.t("`{0}` isn't installed or not on PATH. {1}", spec.command, spec.install),
+      };
     }
     const provider = this.providerFor(conn);
+    const model = resolveModelId(conn, "fast");
     try {
       const r = await provider.chat(
         // Sent to the MODEL as a connectivity probe, never shown to a person —
         // must stay literal English regardless of the app's language.
         [{ role: "user", content: "Reply with exactly: OK" }],
-        { model: "fast", maxTokens: 16 },
+        // Room for a reasoning model to think before it answers, and as little
+        // thinking as the API allows. 16 tokens went entirely on hidden
+        // reasoning (Gemini, gpt-oss, o-series) and a working key read as broken.
+        { model: "fast", maxTokens: 256, thinking: "off" },
       );
-      const model = resolveModelId(conn, "fast") ?? "model";
-      if (r.text.trim().length > 0 || r.stopReason === "stop") {
-        return { ok: true, message: l10n.t("Connected — {0} responded.", model), model };
+      // A 200 that stopped at the cap is still the model answering: the key,
+      // URL and model id all work, which is what this button asks.
+      if (r.text.trim().length > 0 || r.stopReason === "stop" || r.stopReason === "length") {
+        return { ok: true, message: l10n.t("Connected — {0} responded.", model ?? "model"), model: model ?? "model" };
       }
       return { ok: false, message: l10n.t("The model returned an empty response.") };
     } catch (err) {
@@ -445,7 +469,9 @@ export class AiBridge {
       // button exists to give, and it arrived in the crash tracker as
       // "Ai test" (reports #28, #29). Anything else keeps reporting: a 400 or a
       // 404 may be a request or a URL we built wrong, and a non-AiError is ours.
-      return connectionAnswer(err) ? { ok: false, expected: true, message } : { ok: false, message };
+      return connectionAnswer(err, isUserEdited(conn, model))
+        ? { ok: false, expected: true, message }
+        : { ok: false, message };
     }
   }
 
@@ -460,7 +486,7 @@ export class AiBridge {
         label: `${conn.label}${conn.models.mid ? ` · ${conn.models.mid}` : ""}`,
       });
     }
-    return makeProvider(conn, () => this.loadKey(conn.id));
+    return makeProvider(conn, () => this.loadKey(conn.id), netFetch);
   }
 
   private async resolveProvider(connectionId?: string, task?: string): Promise<{ provider: Provider; conn: Connection } | undefined> {
@@ -561,12 +587,25 @@ export class AiBridge {
         default:
           return { requestId, ok: false, message: l10n.t("Unknown task: {0}", task) };
       }
+      // A local CLI that was cancelled before it said anything ends quietly
+      // with nothing — that is the user's Cancel, not an empty answer.
+      if (abort.signal.aborted) {
+        return { requestId, ok: false, expected: true, message: l10n.t("Request cancelled.") };
+      }
       if (text === null) {
         return { requestId, ok: false, message: l10n.t("The model returned nothing.") };
       }
       return { requestId, ok: true, text };
     } catch (err) {
-      return { requestId, ok: false, message: err instanceof Error ? err.message : String(err) };
+      // A local CLI that is not installed (CliUnavailableError) is the user's
+      // setup, said with how to install it, and a request the user cancelled
+      // is their choice — neither is a crash (chatSend below says the same).
+      return {
+        requestId,
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+        ...(isExpectedError(err) || abort.signal.aborted ? { expected: true } : {}),
+      };
     } finally {
       this.aborts.delete(requestId);
     }
@@ -768,6 +807,30 @@ export class AiBridge {
     await this.chats.appendTurn(chatId, { role: "user", text: req.goal, at: Date.now() });
 
     try {
+      if (resolved.conn.wire === "cli" && resolved.conn.preset !== "claude-code") {
+        // Codex and the Gemini CLI have no long-lived stdin session like Claude
+        // Code's, so each turn is one run of THAT CLI with the conversation so
+        // far. This branch used to fall into the warm session below, which
+        // always starts `claude` — so a Codex chat answered "The `claude` CLI
+        // isn't installed" on a machine that had only ever installed Codex.
+        const model = req.modelId ?? resolveModelId(resolved.conn, cfg.model);
+        this.send("ai:agentEvent", { requestId, kind: "status", text: l10n.t("Loading the agent") });
+        let acc = "";
+        const text = await resolved.provider.streamText(
+          [...recentTurns(history), { role: "user", content: req.goal }],
+          (d) => {
+            acc += d;
+            this.send("ai:delta", { requestId, delta: d });
+          },
+          { signal: abort.signal, modelId: model, thinking: req.thinking ?? cfg.thinking },
+        );
+        if (abort.signal.aborted) {
+          return { requestId, ok: false, expected: true, message: l10n.t("Session cancelled.") };
+        }
+        const final = (text ?? acc).trim();
+        await this.chats.appendTurn(chatId, { role: "assistant", text: final, at: Date.now() });
+        return { requestId, ok: true, text: final };
+      }
       if (resolved.conn.wire === "cli") {
         const model = req.modelId ?? resolveModelId(resolved.conn, cfg.model);
         const warm = this.chats.warmFor(chatId, { cwd: ctx.root, model, resumeId: session.cliSessionId });
@@ -819,7 +882,14 @@ export class AiBridge {
       await this.chats.appendTurn(chatId, { role: "assistant", text: result.text, at: Date.now() });
       return { requestId, ok: result.stopped !== "error", text: result.text };
     } catch (err) {
-      return { requestId, ok: false, message: err instanceof Error ? err.message : String(err) };
+      // A CLI that is not installed is the user's setup (CliUnavailableError),
+      // and a turn the user stopped is their choice: neither is a crash.
+      return {
+        requestId,
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+        ...(isExpectedError(err) || abort.signal.aborted ? { expected: true } : {}),
+      };
     } finally {
       this.aborts.delete(requestId);
     }
@@ -917,12 +987,18 @@ function asList(v: unknown): string {
  * "couldn't reach") — a refused key (401/403), a rate limit (429), or the
  * provider's own trouble (5xx).
  *
- * Not 404. It is what a wrong base URL or model id gets, and also what a URL
- * our endpoint() joined wrong gets (it has, once: "…/gpt//chat/completions"),
- * and the two cannot be told apart from here.
+ * Also a 400 whose body says it is the key, account or region (`configuration`:
+ * Gemini answers a bad key and an unserved country with 400).
+ *
+ * A 404 only when the user changed the base URL or typed the model id
+ * (`userEdited`). On our own preset URL and model it is what a URL our
+ * endpoint() joined wrong gets (it has, once: "…/gpt//chat/completions") and
+ * what a default the provider retired gets — both ours to hear about.
  */
-export function connectionAnswer(err: unknown): boolean {
+export function connectionAnswer(err: unknown, userEdited = false): boolean {
   if (!(err instanceof AiError)) return false;
+  if (err.configuration) return true;
   const s = err.status;
+  if (s === 404) return userEdited;
   return s === undefined || s === 401 || s === 403 || s === 429 || s >= 500;
 }

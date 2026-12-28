@@ -11,7 +11,7 @@
 
 import Module from "node:module";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GitContext } from "@gitstudio/git-service/GitContext";
@@ -29,6 +29,10 @@ export const said: Said[] = [];
 export const ran: { command: string; args: unknown[] }[] = [];
 export const opened: string[] = [];
 export const clip = { text: "" };
+/** The window the fake runs in: local desktop unless a test says otherwise. */
+export const windowKind: { remoteName: string | undefined; uiKind: number } = { remoteName: undefined, uiKind: 1 };
+/** The workspace's folders, by path: what getWorkspaceFolder finds a file in. A test sets them. */
+export const workspaceFolderPaths: string[] = [];
 /** How a notification with buttons is answered: the label to "click", or undefined. */
 export const notifyAnswer: { fn: (s: Said) => string | undefined } = { fn: () => undefined };
 
@@ -338,6 +342,12 @@ const stub: Record<string, unknown> = {
     },
   },
   env: {
+    get remoteName() {
+      return windowKind.remoteName;
+    },
+    get uiKind() {
+      return windowKind.uiKind;
+    },
     clipboard: {
       writeText: async (t: string) => {
         clip.text = t;
@@ -361,13 +371,23 @@ const stub: Record<string, unknown> = {
     },
     textDocuments: [],
     workspaceFolders: [],
+    getWorkspaceFolder: (u: FakeUri) => {
+      const folder = workspaceFolderPaths.find((p) => u.fsPath === p || u.fsPath.startsWith(`${p}/`));
+      return folder === undefined ? undefined : { uri: mkUri("file", folder), name: folder, index: 0 };
+    },
+    // The real disk under the test repository: what is there, is there.
+    fs: {
+      stat: async (u: FakeUri) => statSync(u.fsPath),
+    },
   },
   languages: {
     registerHoverProvider: (_sel: unknown, provider: unknown) => {
       hoverProviders.push(provider);
       return { dispose() {} };
     },
+    registerCodeLensProvider: () => ({ dispose() {} }),
   },
+  UIKind: { Desktop: 1, Web: 2 },
   Uri,
   Range,
   Position,
@@ -414,6 +434,7 @@ export function resetRecords(): void {
   opened.length = 0;
   asked.length = 0;
   clip.text = "";
+  workspaceFolderPaths.length = 0;
   dialog.confirm = true;
   dialog.pick = undefined;
   dialog.input = undefined;

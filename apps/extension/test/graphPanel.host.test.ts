@@ -438,6 +438,44 @@ test("the chip's Checkout switches to the branch by its full name", async () => 
   await g.nth("graphInit", 2);
 });
 
+test("the chip's Merge hands off to the branch menus' merge command, by full name and ref type (issue #141)", async () => {
+  const { one, entry } = history();
+  const g = track(open(entry));
+  await g.nth("graphInit", 1);
+  g.w.send({ type: "mergeRef", sha: one, name: "heads/release", kind: "head", fullName: "refs/heads/release" });
+  g.w.send({ type: "mergeRef", sha: one, name: "origin/x", kind: "remoteHead", fullName: "refs/remotes/origin/x" });
+  g.w.send({ type: "mergeRef", sha: one, name: "v1", kind: "tag", fullName: "refs/tags/v1" });
+  await kit.until(() => kit.ran.length >= 3, "three commands");
+  assert.deepEqual(
+    kit.ran.map((c) => [c.command, c.args[0]]),
+    [
+      ["gitstudio.branch.merge", { ref: { name: "heads/release", type: "head", fullName: "refs/heads/release", sha: one, isCurrent: false } }],
+      ["gitstudio.branch.merge", { ref: { name: "origin/x", type: "remote", fullName: "refs/remotes/origin/x", sha: one, isCurrent: false } }],
+      ["gitstudio.branch.merge", { ref: { name: "v1", type: "tag", fullName: "refs/tags/v1", sha: one, isCurrent: false } }],
+    ],
+  );
+});
+
+test("the chip's Merge into… hands off to the merge-into command, by full name and ref type (issue #173)", async () => {
+  const { one, entry } = history();
+  const g = track(open(entry));
+  await g.nth("graphInit", 1);
+  g.w.send({ type: "mergeRefInto", sha: one, name: "main", kind: "currentHead", fullName: "refs/heads/main" });
+  g.w.send({ type: "mergeRefInto", sha: one, name: "heads/release", kind: "head", fullName: "refs/heads/release" });
+  g.w.send({ type: "mergeRefInto", sha: one, name: "origin/x", kind: "remoteHead", fullName: "refs/remotes/origin/x" });
+  g.w.send({ type: "mergeRefInto", sha: one, name: "v1", kind: "tag", fullName: "refs/tags/v1" });
+  await kit.until(() => kit.ran.length >= 4, "four commands");
+  assert.deepEqual(
+    kit.ran.map((c) => [c.command, c.args[0]]),
+    [
+      ["gitstudio.branch.mergeInto", { ref: { name: "main", type: "head", fullName: "refs/heads/main", sha: one, isCurrent: true } }],
+      ["gitstudio.branch.mergeInto", { ref: { name: "heads/release", type: "head", fullName: "refs/heads/release", sha: one, isCurrent: false } }],
+      ["gitstudio.branch.mergeInto", { ref: { name: "origin/x", type: "remote", fullName: "refs/remotes/origin/x", sha: one, isCurrent: false } }],
+      ["gitstudio.branch.mergeInto", { ref: { name: "v1", type: "tag", fullName: "refs/tags/v1", sha: one, isCurrent: false } }],
+    ],
+  );
+});
+
 test("Start Interactive Rebase Here and Open in Graph hand off to their commands", async () => {
   const { one, entry } = history();
   const g = track(open(entry));
@@ -478,6 +516,151 @@ test("a several-commit rewrite runs and reloads: Drop 2 commits leaves the other
   await g.nth("graphInit", 2);
   assert.deepEqual(r.git("log", "--format=%s").split("\n"), ["three", "base"]);
   void three;
+});
+
+// ── Compare With… (#123) ─────────────────────────────────────────────────────
+
+/** Compare panels opened since `from` (kit.panels' length before the test). */
+const comparePanels = (from: number) => kit.panels.slice(from).filter((x) => x.viewType === "gitstudio.compare");
+
+/** The Compare panel opened since `from`, closed and forgotten when the test
+ *  ends: it is one shared panel, the next test must open its own, and the
+ *  editor-tab graph's test counts every panel there is. */
+async function comparePanel(from: number): Promise<kit.FakePanel> {
+  const p = await kit.until(() => comparePanels(from)[0], "the Compare panel");
+  live.push({
+    dispose: () => {
+      p.dispose();
+      kit.panels.splice(kit.panels.indexOf(p), 1);
+    },
+  });
+  return p;
+}
+
+/** What the panel's page was handed: its DATA, once a comparison has painted. */
+async function compared(p: kit.FakePanel): Promise<{ base: string; head: string; threeDot: boolean; files: { path: string }[] }> {
+  const html = await kit.until(() => p.webview.html.includes("const DATA = ") && p.webview.html, "a painted comparison");
+  const json = html.slice(html.indexOf("const DATA = ") + "const DATA = ".length, html.indexOf(";\n", html.indexOf("const DATA = ")));
+  return JSON.parse(json);
+}
+
+test("Compare With… is on one commit's menu, beside Copy SHA", async () => {
+  const { two, entry } = history();
+  const g = track(open(entry));
+  await g.nth("graphInit", 1);
+  g.w.send({ type: "contextMenu", sha: two, x: 1, y: 1 });
+  const menu = await g.nth("commitMenu", 1);
+  const ids = menu.items.map((i: { id: string; sep?: boolean }) => (i.sep ? "—" : i.id));
+  assert.deepEqual(ids.slice(-4), ["—", "compareWith", "copySha", "copyMessage"]);
+  const item = menu.items.find((i: { id: string }) => i.id === "compareWith");
+  assert.equal(item.label, "Compare With…");
+  assert.equal(item.icon, "git-compare");
+});
+
+test("Compare With… offers every branch, remote branch and tag by full name, and a SHA row first", async () => {
+  const { r, one, entry } = history();
+  r.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  r.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+  const g = track(open(entry));
+  await g.nth("graphInit", 1);
+  const from = kit.panels.length;
+  kit.dialog.pick = undefined; // dismissed
+  g.w.send({ type: "commitMenuAction", sha: one, id: "compareWith" });
+  await kit.until(() => kit.asked.length > 0, "the question");
+  const q = kit.asked[0];
+  assert.equal(q.kind, "pick");
+  assert.equal(q.title, `Compare ${one.slice(0, 7)} with…`);
+  assert.deepEqual(
+    q.choices!.map((c) => [c.id, c.label]),
+    [
+      ["enter-commit", "Enter a commit SHA…"],
+      ["refs/heads/feature", "feature"],
+      ["refs/heads/main", "main"],
+      // origin/HEAD is a pointer to origin/main, not a branch of its own.
+      ["refs/remotes/origin/main", "origin/main"],
+      ["refs/tags/v1", "v1"],
+    ],
+  );
+  // Dismissed: nothing opens.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(comparePanels(from).length, 0);
+});
+
+test("picking a tag opens Compare from the commit to it, as the plain diff between the two", async () => {
+  const { two, entry } = history();
+  const g = track(open(entry));
+  await g.nth("graphInit", 1);
+  const from = kit.panels.length;
+  kit.dialog.pick = "refs/tags/v1";
+  g.w.send({ type: "commitMenuAction", sha: two, id: "compareWith" });
+  const p = await comparePanel(from);
+  const data = await compared(p);
+  assert.equal(data.base, two);
+  assert.equal(data.head, "refs/tags/v1");
+  // v1 is older than `two`: "what v1 adds" would be nothing. The two-dot diff
+  // is what changed between them — two.txt, which v1 does not have.
+  assert.equal(data.threeDot, false);
+  assert.deepEqual(data.files.map((f) => f.path), ["two.txt"]);
+  // Named the way a person reads them: a short sha, a tag by its name.
+  assert.equal(p.title, `Compare: ${two.slice(0, 7)} ↔ v1`);
+  assert.match(p.webview.html, new RegExp(`id="pick-base"[^>]*><i class="codicon codicon-git-commit"></i><span class="nm">${two.slice(0, 7)}</span>`));
+  assert.match(p.webview.html, /id="pick-head"[^>]*><i class="codicon codicon-tag"><\/i><span class="nm">v1<\/span>/);
+});
+
+test("a tag and a branch of one name: the one picked is the one compared", async () => {
+  const { r, base, one, two, entry } = history();
+  r.git("branch", "release", two);
+  r.git("tag", "release", base);
+  const g = track(open(entry));
+  await g.nth("graphInit", 1);
+  const from = kit.panels.length;
+  kit.dialog.pick = (a) => {
+    const rows = a.choices!.filter((c) => c.label === "release").map((c) => c.id);
+    assert.deepEqual(rows, ["refs/heads/release", "refs/tags/release"], "both listed, each by its full name");
+    return "refs/heads/release";
+  };
+  g.w.send({ type: "commitMenuAction", sha: one, id: "compareWith" });
+  const data = await compared(await comparePanel(from));
+  assert.equal(data.head, "refs/heads/release");
+  // The branch is at `two`; the tag at `base` would have listed one.txt.
+  assert.deepEqual(data.files.map((f) => f.path), ["two.txt"]);
+});
+
+test("Enter a commit SHA…: a text that names no commit asks again, and a short sha compares by its full one", async () => {
+  const { base, two, entry } = history();
+  const g = track(open(entry));
+  await g.nth("graphInit", 1);
+  const from = kit.panels.length;
+  kit.dialog.pick = "enter-commit";
+  const typed = ["nope", "--output=x", "deadbeef", ` ${base.slice(0, 8)} `];
+  kit.dialog.input = () => typed.shift();
+  g.w.send({ type: "commitMenuAction", sha: two, id: "compareWith" });
+  const data = await compared(await comparePanel(from));
+  assert.equal(data.base, two);
+  assert.equal(data.head, base, "the full sha, never the abbreviation typed");
+  const inputs = kit.asked.filter((a) => a.kind === "input");
+  assert.deepEqual(
+    inputs.map((a) => [a.value, a.text]),
+    [
+      ["", ""],
+      ["nope", "nope is not a commit in this repository."],
+      ["--output=x", "--output=x is not a commit in this repository."],
+      ["deadbeef", "deadbeef is not a commit in this repository."],
+    ],
+  );
+});
+
+test("Enter a commit SHA… dismissed opens nothing", async () => {
+  const { two, entry } = history();
+  const g = track(open(entry));
+  await g.nth("graphInit", 1);
+  const from = kit.panels.length;
+  kit.dialog.pick = "enter-commit";
+  kit.dialog.input = undefined;
+  g.w.send({ type: "commitMenuAction", sha: two, id: "compareWith" });
+  await kit.until(() => kit.asked.some((a) => a.kind === "input"), "the SHA field");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(comparePanels(from).length, 0);
 });
 
 // ── The details pane's toolbar ───────────────────────────────────────────────
@@ -613,6 +796,143 @@ test("opening an uncommitted file: HEAD against the file on disk, nothing on the
   assert.equal(sideOf(a.args[0]).rev, EMPTY_TREE);
   assert.equal(sideOf(d.args[1]).rev, EMPTY_TREE);
   assert.match(ren.args[0].query, /at=was\.txt/, "HEAD's side of a rename is read under its old name");
+});
+
+test("a file's working-tree copy opens as itself; one gone from the working tree since is said in words", async () => {
+  const { r, entry } = history();
+  const g = track(open(entry));
+  await g.nth("graphInit", 1);
+  g.w.send({ type: "openWorkspaceFile", path: "one.txt" });
+  const openedFile = await kit.until(() => kit.ran.find((c) => c.command === "vscode.open"), "opened");
+  assert.equal(normalize((openedFile.args[0] as any).fsPath), join(r.dir, "one.txt"));
+  assert.deepEqual(openedFile.args[1], { preview: false });
+  assert.equal(kit.ran.filter((c) => c.command === "vscode.diff").length, 0, "the file itself, not a diff");
+
+  r.git("rm", "-q", "one.txt");
+  g.w.send({ type: "openWorkspaceFile", path: "one.txt" });
+  const note = await kit.until(() => kit.said.find((s) => s.text.includes("in the working tree")), "said");
+  assert.equal(note.kind, "info");
+  assert.match(note.text, /: one\.txt\.$/, "the path as it is, not capitalised into a sentence");
+  assert.equal(kit.ran.filter((c) => c.command === "vscode.open").length, 1, "nothing opened for a file that is gone");
+});
+
+// ── A changed file's menu (#172) ─────────────────────────────────────────────
+
+test("a file's menu copies its path whole, or as git shows it, and says so in the status bar", async () => {
+  const { r, entry } = history();
+  const g = track(open(entry));
+  await g.nth("graphInit", 1);
+  g.w.send({ type: "fileAction", action: "copyPath", path: "one.txt", dir: false });
+  await kit.until(() => kit.clip.text, "copied");
+  assert.equal(normalize(kit.clip.text), join(r.dir, "one.txt"), "the absolute path, whole — not doCopy's short form");
+  const said = kit.said.filter((s) => s.kind === "status").map((s) => s.text);
+  assert.deepEqual(said, ["$(check) Copied the path."]);
+  assert.equal(kit.said.filter((s) => s.kind !== "status").length, 0, "no toast for a copy");
+
+  g.w.send({ type: "fileAction", action: "copyRelativePath", path: "src/deep/a.ts", dir: false });
+  await kit.until(() => kit.clip.text === "src/deep/a.ts", "the relative path copied");
+  // A folder's path is copied the same way: it need not be on disk to be named.
+  g.w.send({ type: "fileAction", action: "copyPath", path: "src/deep", dir: true });
+  await kit.until(() => kit.clip.text.endsWith("deep"), "the folder's path copied");
+  assert.equal(normalize(kit.clip.text), join(r.dir, "src", "deep"));
+});
+
+test("a file's menu refuses a path that is not one inside the repository, whatever it asks", async () => {
+  const { entry } = history();
+  const g = track(open(entry));
+  await g.nth("graphInit", 1);
+  const escapes = ["../outside.txt", "a/../../outside.txt", "/etc/passwd", "C:/Windows/win.ini", "..", ""];
+  for (const path of escapes) {
+    for (const action of ["copyPath", "copyRelativePath", "openFile", "reveal", "revealInOS", "history"]) {
+      g.w.send({ type: "fileAction", action, path, dir: false });
+    }
+  }
+  // The last of them is answered before this one, which is in the repository.
+  g.w.send({ type: "fileAction", action: "copyRelativePath", path: "one.txt", dir: false });
+  await kit.until(() => kit.clip.text === "one.txt", "the good one copied");
+  assert.deepEqual(kit.ran, [], "nothing opened or revealed");
+  assert.deepEqual(kit.said.filter((s) => s.kind !== "status"), [], "and nothing to say about a path that was never in it");
+});
+
+test("a Remote or web window offers no OS reveal, and an Explorer reveal it cannot do is said (#172)", async () => {
+  for (const kind of [{ remoteName: "ssh-remote", uiKind: 1 }, { remoteName: undefined, uiKind: 2 }]) {
+    kit.windowKind.remoteName = kind.remoteName;
+    kit.windowKind.uiKind = kind.uiKind;
+    try {
+      const { entry } = history();
+      const g = track(open(entry));
+      const init = await g.nth("graphInit", 1);
+      assert.ok(init.fileActions, "the host says what it can do");
+      assert.ok(!init.fileActions.includes("revealInOS"), "no local file manager to reveal in");
+      assert.ok(init.fileActions.includes("reveal") && init.fileActions.includes("copyPath"));
+      // Outside the workspace folders the Explorer has no row, and the OS
+      // fallback would silently do nothing for a remote file: say so instead.
+      kit.ran.length = 0;
+      g.w.send({ type: "fileAction", action: "reveal", path: "one.txt", dir: false });
+      const note = await kit.until(() => kit.said.find((s) => s.text.includes("outside this window's workspace folders")), "said");
+      assert.equal(note.kind, "info");
+      assert.deepEqual(kit.ran.filter((c) => c.command === "revealFileInOS"), []);
+      kit.said.length = 0;
+    } finally {
+      kit.windowKind.remoteName = undefined;
+      kit.windowKind.uiKind = 1;
+    }
+  }
+});
+
+test("a local window's host offers every file action, the OS reveal included (#172)", async () => {
+  const { entry } = history();
+  const g = track(open(entry));
+  const init = await g.nth("graphInit", 1);
+  assert.deepEqual([...init.fileActions].sort(), ["copyPath", "copyRelativePath", "history", "openFile", "reveal", "revealInOS"]);
+});
+
+test("Reveal is the Explorer view's for a file in the workspace, the OS's file manager otherwise; Open File and Show File History act on the file", async () => {
+  const { r, entry } = history();
+  const g = track(open(entry));
+  await g.nth("graphInit", 1);
+  const ran = (command: string) => kit.ran.filter((c) => c.command === command).map((c) => normalize((c.args[0] as any).fsPath));
+
+  // The repository is not in the workspace's folders: the Explorer view has no row for it.
+  g.w.send({ type: "fileAction", action: "reveal", path: "one.txt", dir: false });
+  await kit.until(() => ran("revealFileInOS").length === 1, "revealed in the OS");
+  assert.deepEqual(ran("revealFileInOS"), [join(r.dir, "one.txt")]);
+  assert.deepEqual(ran("revealInExplorer"), []);
+
+  kit.workspaceFolderPaths.push(r.dir);
+  g.w.send({ type: "fileAction", action: "reveal", path: "one.txt", dir: false });
+  await kit.until(() => ran("revealInExplorer").length === 1, "revealed in the Explorer view");
+  assert.deepEqual(ran("revealInExplorer"), [join(r.dir, "one.txt")]);
+  g.w.send({ type: "fileAction", action: "revealInOS", path: "one.txt", dir: false });
+  await kit.until(() => ran("revealFileInOS").length === 2, "the file manager, when asked for it");
+  assert.deepEqual(ran("revealFileInOS"), [join(r.dir, "one.txt"), join(r.dir, "one.txt")]);
+
+  g.w.send({ type: "fileAction", action: "openFile", path: "two.txt", dir: false });
+  await kit.until(() => ran("vscode.open").length === 1, "opened");
+  assert.deepEqual(ran("vscode.open"), [join(r.dir, "two.txt")]);
+
+  g.w.send({ type: "fileAction", action: "history", path: "two.txt", dir: false });
+  await kit.until(() => ran("gitstudio.openFileAtRevision").length === 1, "its history");
+  const history_ = kit.ran.find((c) => c.command === "gitstudio.openFileAtRevision")!;
+  assert.equal((history_.args[0] as any).scheme, "file", "on the file, by its URI — not the active editor's");
+  assert.deepEqual(ran("gitstudio.openFileAtRevision"), [join(r.dir, "two.txt")]);
+
+  // A folder has no file to open and no history of its own; it reveals.
+  kit.ran.length = 0;
+  g.w.send({ type: "fileAction", action: "history", path: "sub", dir: true });
+  g.w.send({ type: "fileAction", action: "openFile", path: "sub", dir: true });
+  r.write("marker.txt", "m\n");
+  g.w.send({ type: "fileAction", action: "revealInOS", path: "marker.txt", dir: false });
+  await kit.until(() => ran("revealFileInOS").length === 1, "the marker revealed");
+  assert.deepEqual(kit.ran.map((c) => c.command), ["revealFileInOS"], "a folder's history or Open File does nothing");
+
+  // A file gone from the working tree since is said in words, and nothing is revealed.
+  r.git("rm", "-q", "one.txt");
+  g.w.send({ type: "fileAction", action: "reveal", path: "one.txt", dir: false });
+  const note = await kit.until(() => kit.said.find((s) => s.text.includes("in the working tree")), "said");
+  assert.equal(note.kind, "info");
+  assert.match(note.text, /: one\.txt\.$/);
+  assert.equal(kit.ran.length, 1, "nothing more revealed");
 });
 
 // ── Revealing ────────────────────────────────────────────────────────────────

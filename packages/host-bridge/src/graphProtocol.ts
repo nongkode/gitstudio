@@ -5,7 +5,8 @@
 // of any `vscode`/`node`/`monaco` import — the webview (browser context) imports
 // it too, and the engine/host-bridge purity guard depends on it staying pure.
 
-import type { CommitDetailsPayload } from "./commitDetailsProtocol";
+import type { CommitDetailsPayload, FileActionId } from "./commitDetailsProtocol";
+import type { CombinedChanges } from "./git";
 
 /** A ref decoration attached to a commit (a branch tip, remote, or tag). */
 export interface WireRef {
@@ -142,6 +143,12 @@ export interface GraphInitMessage {
    */
   refPreset?: RefPreset;
   /**
+   * The changed-file menu's actions this host can carry out (#172), when they
+   * differ from the webview's default: a Remote, WSL, container or web window
+   * has no local file manager to reveal in.
+   */
+  fileActions?: readonly FileActionId[];
+  /**
    * Every ref the picker can offer — the filtered-out ones included — sent
    * only when it CHANGED since this host last sent one to this webview.
    *
@@ -238,6 +245,21 @@ export interface GraphFilesLayoutMessage {
   layout: GraphFilesLayout;
 }
 
+/**
+ * Which of the details pane's files has its diff open (#158): `path` in
+ * commit `sha`, whose row the pane lights; neither, when none of the diffs
+ * the pane opened is open any more. Sent when the user switches to or closes
+ * one of those diffs' tabs, and after every `commitDetails`, so a commit
+ * shown again lights the file still open. A pane lights the file it opens
+ * itself, so a host that never sends this leaves the clicked row lit until
+ * another is clicked or another commit is shown.
+ */
+export interface GraphActiveFileMessage {
+  type: "activeFile";
+  sha?: string;
+  path?: string;
+}
+
 /** One item in the in-graph commit actions popover (host builds the list). */
 export interface GraphMenuItem {
   /** Action id posted back as `commitMenuAction` (empty for a separator). */
@@ -279,6 +301,19 @@ export interface GraphCommitsSummaryMessage {
   items: GraphMenuItem[];
 }
 
+/**
+ * The files a multi-selection changed, as one change (#161), for the "N
+ * commits selected" summary — or `failed` when git could not say. `shas` is
+ * echoed, as commitsSummary's is, so a late answer for a selection that has
+ * since changed is dropped.
+ */
+export interface GraphCommitsFilesMessage {
+  type: "commitsFiles";
+  shas: string[];
+  files?: CombinedChanges;
+  failed?: true;
+}
+
 export type GraphHostMessage =
   | GraphInitMessage
   | GraphAppendMessage
@@ -288,8 +323,10 @@ export type GraphHostMessage =
   | GraphAuthorAvatarsMessage
   | GraphAvatarPrefsMessage
   | GraphFilesLayoutMessage
+  | GraphActiveFileMessage
   | GraphCommitMenuMessage
   | GraphCommitsSummaryMessage
+  | GraphCommitsFilesMessage
   | GraphCommitContainsMessage
   | GraphRebaseChainMessage
   | GraphErrorMessage;
@@ -368,9 +405,43 @@ export type GraphWebviewMessage =
    * Open a changed file from the details panel as a diff. `oldPath` is the
    * file's name in the parent when the commit renamed it (the parent side is
    * read under that name); `status` is git's letter (A has no parent side, D
-   * no commit side).
+   * no commit side). `preserveFocus`: the keyboard stays in the list (Space).
    */
-  | { type: "openFile"; sha: string; path: string; oldPath?: string; status?: string; wip?: boolean }
+  | {
+      type: "openFile";
+      sha: string;
+      path: string;
+      oldPath?: string;
+      status?: string;
+      wip?: boolean;
+      preserveFocus?: boolean;
+    }
+  /**
+   * Open a file of the "N commits selected" summary's combined change (#161)
+   * as a diff: `oldPath` (else `path`) at `from` against `path` at `to` — both
+   * full shas, or git's empty tree. `key` names the selection, and the host
+   * hands it back in `activeFile` while that diff is the open one.
+   */
+  | {
+      type: "openCombinedFile";
+      key: string;
+      path: string;
+      oldPath?: string;
+      status?: string;
+      from: string;
+      to: string;
+      preserveFocus?: boolean;
+    }
+  /** Open a changed file's working-tree copy itself, not its diff. `path` is
+   *  relative to the repository root. */
+  | { type: "openWorkspaceFile"; path: string }
+  /**
+   * An item of a changed file's or folder's context menu in the details pane
+   * (#172). `path` is relative to the repository root; `dir` says it names a
+   * folder of the tree. The host refuses a path that walks out of the
+   * repository, as it does for openWorkspaceFile.
+   */
+  | { type: "fileAction"; action: FileActionId; path: string; dir: boolean }
   /** A commit action from the details panel's toolbar. */
   | { type: "commitAction"; action: string; sha: string }
   /**
@@ -426,4 +497,19 @@ export type GraphWebviewMessage =
    * at. The webview resolves the chip through the ref list (chipRefs), where
    * the full name git gave it lives.
    */
-  | { type: "checkoutRef"; sha: string; name: string; kind: WireRef["kind"]; fullName: string };
+  | { type: "checkoutRef"; sha: string; name: string; kind: WireRef["kind"]; fullName: string }
+  /**
+   * "Merge <ref> into <current>" from a chip's own menu (issue #141): the
+   * host runs its merge-into-current command — the same question, Stash &
+   * Retry, conflict report and Undo as the branch menus' item, and git's own
+   * merge message. `fullName` is what is merged (see checkoutRef for why
+   * never the chip's short name); `name` and `kind` are the chip's words.
+   */
+  | { type: "mergeRef"; sha: string; name: string; kind: WireRef["kind"]; fullName: string }
+  /**
+   * "Merge <ref> into…" from a chip's own menu (issue #173): the host asks
+   * which local branch to merge it into — checked out or not — and runs its
+   * merge-into command: a fast-forward without a checkout where it can, else
+   * a checkout and the merge door. `fullName` as for mergeRef.
+   */
+  | { type: "mergeRefInto"; sha: string; name: string; kind: WireRef["kind"]; fullName: string };

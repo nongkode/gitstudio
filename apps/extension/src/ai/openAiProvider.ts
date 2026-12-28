@@ -1,8 +1,11 @@
 import {
   OpenAiSseParser,
   extractOpenAiText,
+  isOpenAiReasoningModel,
+  openAiReasoningEffort,
   type OpenAiChatResponse,
 } from "@gitstudio/engine/ai/aiCore";
+import { defaultModelsForEndpoint } from "@gitstudio/engine/ai/providerDefaults";
 import type {
   AiProvider,
   CompleteRequest,
@@ -32,6 +35,22 @@ export interface OpenAiConfig {
   models: Record<ModelTier, string>;
 }
 
+/**
+ * The models to use: yours, or — when you have set none at all — the defaults
+ * of the provider the base URL points at (OpenAI's for api.openai.com, Groq's
+ * for api.groq.com, Ollama's for localhost:11434, …), from the table the
+ * desktop app seeds its connections with. The settings used to default to
+ * gpt-4o for EVERY endpoint, so someone on Groq or a local server was sent
+ * OpenAI's model. One tier of your own is kept for every tier (modelFor falls
+ * back across tiers) rather than mixed with a provider default. An endpoint we
+ * do not know (a custom server) has no default: its model is yours to name.
+ */
+export function withProviderDefaults(cfg: OpenAiConfig): OpenAiConfig {
+  const blank = (["fast", "mid", "deep"] as const).every((t) => !cfg.models[t]?.trim());
+  const defaults = blank ? defaultModelsForEndpoint(cfg.baseUrl) : undefined;
+  return defaults ? { baseUrl: cfg.baseUrl, models: { ...defaults } } : cfg;
+}
+
 export interface OpenAiProviderOptions {
   /**
    * Injected secret getter — returns the stored key, or undefined when unset.
@@ -49,13 +68,19 @@ export interface OpenAiProviderOptions {
 
 interface OpenAiRequestBody {
   model: string;
-  max_tokens: number;
+  /** Every model but OpenAI's reasoning families (see buildBody). */
+  max_tokens?: number;
+  /** OpenAI's reasoning families: they answer `max_tokens` with HTTP 400. */
+  max_completion_tokens?: number;
+  reasoning_effort?: "low" | "high";
   messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
   stream?: boolean;
 }
 
 export class OpenAiProvider implements AiProvider {
   readonly id = "openai";
+  /** finish_reason of the last complete() answer (see AiProvider.lastStop). */
+  lastStop: string | undefined;
 
   constructor(private readonly opts: OpenAiProviderOptions) {}
 
@@ -112,11 +137,23 @@ export class OpenAiProvider implements AiProvider {
       messages.push({ role: "system", content: req.system });
     }
     messages.push({ role: "user", content: req.prompt });
-    const body: OpenAiRequestBody = {
-      model,
-      max_tokens: this.maxTokensFor(req),
-      messages,
-    };
+    const body: OpenAiRequestBody = { model, messages };
+    // OpenAI's reasoning models (o-series, gpt-5 and later) answer `max_tokens`
+    // with HTTP 400 and take `max_completion_tokens` — the same rule as the
+    // desktop's provider, from the one shared helper. Now that no OpenAI
+    // model is chosen for you, the one you pick is likely to be one of them.
+    const cap = this.maxTokensFor(req);
+    if (isOpenAiReasoningModel(model)) {
+      body.max_completion_tokens = cap;
+    } else {
+      body.max_tokens = cap;
+    }
+    // Their cap counts hidden thinking too: a short task at the default
+    // effort can come back empty. These features are short tasks — low.
+    const effort = openAiReasoningEffort(model, "off", cfg.baseUrl);
+    if (effort) {
+      body.reasoning_effort = effort;
+    }
     if (stream) {
       body.stream = true;
     }
@@ -167,6 +204,7 @@ export class OpenAiProvider implements AiProvider {
   }
 
   async complete(req: CompleteRequest): Promise<string | null> {
+    this.lastStop = undefined;
     const cfg = this.opts.config();
     const model = this.modelFor(cfg, req.model ?? "fast");
     if (!model) {
@@ -185,6 +223,7 @@ export class OpenAiProvider implements AiProvider {
         return null;
       }
       const json = (await res.json()) as OpenAiChatResponse;
+      this.lastStop = json.choices?.[0]?.finish_reason;
       return extractOpenAiText(json);
     } catch (err) {
       if (isAbort(err)) {

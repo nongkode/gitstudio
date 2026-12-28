@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.4.3 — 2026-12-04
+
+### Security
+
+- **DOMPurify 3.5.1.** The library that cleans the HTML Merge Studio's views render is updated past the advisories published since 1.4.2. Merge Studio doesn't use the option most of them concern, but the fixed version is the one to ship.
+
+## 1.4.2 — 2026-10-14
+
+### Fixed
+
+- **"Reopen Editor With…" on a diff offers the comparison, not an empty 3-pane merge.** The merge editor was listed for every file, and picking it on a diff opened an empty merge. It is now offered only where it belongs, and the list has **Merge Studio (diff)** instead, which opens the diff you picked in Merge Studio's side-by-side comparison — a single file is compared with HEAD ([#110](https://github.com/GitStudioHQ/gitstudio/pull/110); thanks, @billdwhite).
+
+## 1.4.1 — 2026-10-13
+
+### Changed
+
+- **GitStudio's own views reach the comparison too.** With `jbMerge.useAsDefaultDiffViewer` on and GitStudio installed, diffs from GitStudio's Changes list, Commit Graph, stashes, history, blame, compare, worktrees and push review open in Merge Studio's comparison as well; GitStudio's `gitstudio.diff.comparisonIn` setting chooses which. Pull request diffs stay in VS Code's diff editor ([#101](https://github.com/GitStudioHQ/gitstudio/issues/101), [#102](https://github.com/GitStudioHQ/gitstudio/pull/102); thanks, @billdwhite).
+
 ## 1.4.0 — 2026-10-12
 
 ### Added

@@ -2,7 +2,7 @@
   "name": "gitstudio",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "1.19.0",
+  "version": "1.28.0",
   "publisher": "gitstudio",
   "license": "Apache-2.0",
   "icon": "media/icon.png",
@@ -152,6 +152,16 @@
       {
         "viewType": "gitstudio.mergeEditor",
         "displayName": "%customEditor.gitstudio.mergeEditor.displayName%",
+        "selector": [
+          {
+            "filenamePattern": "*.gitstudio-merge"
+          }
+        ],
+        "priority": "option"
+      },
+      {
+        "viewType": "gitstudio.diffEditor",
+        "displayName": "%customEditor.gitstudio.diffEditor.displayName%",
         "selector": [
           {
             "filenamePattern": "*"
@@ -502,6 +512,12 @@
       {
         "command": "gitstudio.branch.merge",
         "title": "%command.gitstudio.branch.merge.title%",
+        "category": "GitStudio",
+        "icon": "$(git-merge)"
+      },
+      {
+        "command": "gitstudio.branch.mergeInto",
+        "title": "%command.gitstudio.branch.mergeInto.title%",
         "category": "GitStudio",
         "icon": "$(git-merge)"
       },
@@ -907,7 +923,8 @@
       {
         "command": "gitstudio.revealCommitInGraph",
         "title": "%command.gitstudio.revealCommitInGraph.title%",
-        "category": "GitStudio"
+        "category": "GitStudio",
+        "icon": "$(git-commit)"
       },
       {
         "command": "gitstudio.blame.copyRevision",
@@ -1098,11 +1115,29 @@
             "description": "%config.gitstudio.staging.showGutterState.description%",
             "order": 4
           },
+          "gitstudio.staging.highlightChangedLines": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "%config.gitstudio.staging.highlightChangedLines.markdownDescription%",
+            "order": 5
+          },
           "gitstudio.staging.clickGutterToggles": {
             "type": "boolean",
             "default": false,
             "description": "%config.gitstudio.staging.clickGutterToggles.description%",
-            "order": 5
+            "order": 6
+          },
+          "gitstudio.staging.hoverActions": {
+            "type": "boolean",
+            "default": true,
+            "description": "%config.gitstudio.staging.hoverActions.description%",
+            "order": 7
+          },
+          "gitstudio.staging.codeLens": {
+            "type": "boolean",
+            "default": false,
+            "description": "%config.gitstudio.staging.codeLens.description%",
+            "order": 8
           }
         }
       },
@@ -1240,11 +1275,97 @@
             "order": 3,
             "markdownDescription": "%config.gitstudio.merge.useAsDefaultDiffViewer.markdownDescription%"
           },
+          "gitstudio.diff.comparisonIn": {
+            "type": "object",
+            "scope": "window",
+            "order": 4,
+            "markdownDescription": "%config.gitstudio.diff.comparisonIn.markdownDescription%",
+            "properties": {
+              "vscode": {
+                "type": "boolean",
+                "default": true
+              },
+              "changes": {
+                "type": "boolean",
+                "default": true
+              },
+              "graph": {
+                "type": "boolean",
+                "default": true
+              },
+              "stashes": {
+                "type": "boolean",
+                "default": true
+              },
+              "history": {
+                "type": "boolean",
+                "default": true
+              },
+              "blame": {
+                "type": "boolean",
+                "default": true
+              },
+              "compare": {
+                "type": "boolean",
+                "default": true
+              },
+              "worktrees": {
+                "type": "boolean",
+                "default": true
+              },
+              "push": {
+                "type": "boolean",
+                "default": true
+              }
+            },
+            "additionalProperties": false,
+            "default": {
+              "vscode": true,
+              "changes": true,
+              "graph": true,
+              "stashes": true,
+              "history": true,
+              "blame": true,
+              "compare": true,
+              "worktrees": true,
+              "push": true
+            }
+          },
           "gitstudio.merge.autoApplyNonConflicting": {
             "type": "boolean",
             "default": false,
             "description": "%config.gitstudio.merge.autoApplyNonConflicting.description%",
-            "order": 4
+            "order": 5
+          },
+          "gitstudio.diff.whitespace": {
+            "type": "string",
+            "enum": [
+              "none",
+              "trailing",
+              "all"
+            ],
+            "default": "none",
+            "markdownDescription": "%config.gitstudio.diff.whitespace.markdownDescription%",
+            "enumItemLabels": [
+              "%config.gitstudio.diff.whitespace.enumItemLabels.0%",
+              "%config.gitstudio.diff.whitespace.enumItemLabels.1%",
+              "%config.gitstudio.diff.whitespace.enumItemLabels.2%"
+            ],
+            "order": 6
+          },
+          "gitstudio.diff.highlight": {
+            "type": "string",
+            "enum": [
+              "words",
+              "lines"
+            ],
+            "default": "words",
+            "markdownDescription": "%config.gitstudio.diff.highlight.markdownDescription%",
+            "enumItemLabels": [
+              "%config.gitstudio.diff.highlight.enumItemLabels.0%",
+              "%config.gitstudio.diff.highlight.enumItemLabels.1%"
+            ],
+            "order": 7
           }
         }
       },
@@ -1348,19 +1469,19 @@
           },
           "gitstudio.ai.openai.modelFast": {
             "type": "string",
-            "default": "gpt-4o-mini",
+            "default": "",
             "description": "%config.gitstudio.ai.openai.modelFast.description%",
             "order": 10
           },
           "gitstudio.ai.openai.modelMid": {
             "type": "string",
-            "default": "gpt-4o-mini",
+            "default": "",
             "description": "%config.gitstudio.ai.openai.modelMid.description%",
             "order": 11
           },
           "gitstudio.ai.openai.modelDeep": {
             "type": "string",
-            "default": "gpt-4o",
+            "default": "",
             "description": "%config.gitstudio.ai.openai.modelDeep.description%",
             "order": 12
           }
@@ -1389,6 +1510,38 @@
             "description": "%config.gitstudio.debug.logChildProcesses.description%",
             "order": 3
           }
+        }
+      }
+    ],
+    "colors": [
+      {
+        "id": "gitstudio.changedLines.addedBackground",
+        "description": "%color.gitstudio.changedLines.addedBackground.description%",
+        "defaults": {
+          "dark": "diffEditor.insertedLineBackground",
+          "light": "diffEditor.insertedLineBackground",
+          "highContrast": "#33ff2e26",
+          "highContrastLight": "#48985d33"
+        }
+      },
+      {
+        "id": "gitstudio.changedLines.modifiedBackground",
+        "description": "%color.gitstudio.changedLines.modifiedBackground.description%",
+        "defaults": {
+          "dark": "#1b81a833",
+          "light": "#2090d326",
+          "highContrast": "#1b81a84d",
+          "highContrastLight": "#2090d326"
+        }
+      },
+      {
+        "id": "gitstudio.changedLines.deletedBackground",
+        "description": "%color.gitstudio.changedLines.deletedBackground.description%",
+        "defaults": {
+          "dark": "diffEditor.removedLineBackground",
+          "light": "diffEditor.removedLineBackground",
+          "highContrast": "#ff008f33",
+          "highContrastLight": "#ad070726"
         }
       }
     ],
@@ -1593,6 +1746,11 @@
           "command": "gitstudio.stageWithTicks",
           "when": "gitstudio.hasRepo && resourceScheme == file && scmActiveResourceHasChanges && !isInDiffEditor && activeCustomEditorId != 'gitstudio.mergeEditor'",
           "group": "navigation@9"
+        },
+        {
+          "command": "gitstudio.revealCommitInGraph",
+          "when": "gitstudio.hasRepo && resourceScheme == gitstudio-rev",
+          "group": "navigation@-1"
         }
       ],
       "scm/resourceGroup/context": [
@@ -1646,6 +1804,11 @@
         {
           "command": "gitstudio.openFileAtRevision",
           "group": "1_history@2"
+        },
+        {
+          "command": "gitstudio.revealCommitInGraph",
+          "when": "resourceScheme == gitstudio-rev",
+          "group": "1_history@3"
         },
         {
           "command": "gitstudio.stageSelectedLines",
@@ -1932,6 +2095,10 @@
         {
           "command": "gitstudio.branch.merge",
           "when": "false"
+        },
+        {
+          "command": "gitstudio.branch.mergeInto",
+          "when": "gitstudio.hasRepo"
         },
         {
           "command": "gitstudio.branch.rebase",

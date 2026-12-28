@@ -213,14 +213,64 @@ test("a file outside every repository, or not on disk, or too long to blame, get
 test("a blame git cannot run is logged, and the line is left bare", async () => {
   const s = setup();
   const logged: string[] = [];
-  const e = editor(doc(join(s.r.dir, "never-committed.txt"), { text: "x\n" }), 0);
-  e.document.isDirty = false;
+  const blame = s.r.ctx.blame as unknown as { blameFile: (...a: unknown[]) => Promise<unknown> };
+  blame.blameFile = () => Promise.reject(new Error("git blame failed for f.txt (exit 128): fatal: bad object"));
+  const e = editor(doc(s.file), 0);
   focus(e);
   const ui = start(s, (m) => logged.push(m));
   await kit.until(() => logged.length, "logged");
-  assert.match(logged[0], /^blame failed for never-committed\.txt: /);
+  assert.match(logged[0], /^blame failed for f\.txt: /);
   await kit.until(() => e.painted.has(ui.inline.id), "cleared");
   assert.deepEqual(e.painted.get(ui.inline.id), []);
+});
+
+test("a file not in HEAD is blamed once, quietly — not on every edit — until a commit adds it (#115)", async () => {
+  const s = setup();
+  const logged: string[] = [];
+  const blame = s.r.ctx.blame as unknown as { blameFile: (...a: unknown[]) => Promise<unknown> };
+  const real = blame.blameFile.bind(blame);
+  let asked = 0;
+  blame.blameFile = (...a: unknown[]) => {
+    asked++;
+    return real(...a);
+  };
+  const path = join(s.r.dir, "never-committed.txt");
+  s.r.write("never-committed.txt", "x\n");
+  let d = doc(path, { text: "x\n" });
+  const e = editor(d, 0);
+  focus(e);
+  const ui = start(s, (m) => logged.push(m));
+  await kit.until(() => asked === 1 && e.painted.has(ui.inline.id), "the first look");
+  // Typing: every edit is a new version, and each moves the caret.
+  for (let v = 2; v <= 6; v++) {
+    d = doc(path, { text: "x".repeat(v) + "\n" });
+    d.version = v;
+    e.document = d;
+    kit.editorEvents.docChanged.fire({ document: d });
+    kit.editorEvents.selection.fire({ textEditor: e, kind: 1, selections: [e.selection] });
+    // The hover asks too.
+    await ui.c.getBlame(d as never, s.entry as never);
+  }
+  // Let the caret's debounced re-render run.
+  e.painted.delete(ui.inline.id);
+  e.selection = new kit.Selection(new kit.Position(0, 1), new kit.Position(0, 1));
+  kit.editorEvents.selection.fire({ textEditor: e, kind: 1, selections: [e.selection] });
+  await kit.until(() => e.painted.has(ui.inline.id), "re-rendered");
+  assert.equal(asked, 1, "git blame is not asked again for a file it said is not in HEAD");
+  assert.deepEqual(logged, [], "and nothing is logged: an untracked file is not a failure");
+  assert.deepEqual(e.painted.get(ui.inline.id), []);
+
+  // A commit adds it: the next look blames it.
+  commitAt(s.r, "never-committed.txt", "x\n", "add it", "2022-01-01T00:00:00Z", "Grace Hopper <g@h.i>");
+  s.repos.fire(repoChange(["refs"]));
+  d = doc(path);
+  d.version = 7;
+  e.document = d;
+  e.selection = new kit.Selection(new kit.Position(0, 0), new kit.Position(0, 0));
+  kit.editorEvents.selection.fire({ textEditor: e, kind: 1, selections: [e.selection] });
+  await kit.until(() => /Grace Hopper/.test(ui.bar.text), "blamed after the commit");
+  assert.equal(asked, 2);
+  assert.deepEqual(logged, []);
 });
 
 test("a commit elsewhere drops the cached blame and repaints the line", async () => {
@@ -268,6 +318,42 @@ test("the hover names the commit, its author and date, with Copy SHA and Show in
   assert.equal(await ui.hover.provideHover(doc("/elsewhere/x.txt", { text: "x\n" }), new kit.Position(0, 0), token()), undefined);
   kit.settings.set("gitstudio.blame.showDiffOnHover", false);
   assert.equal(await ui.hover.provideHover(d, new kit.Position(1, 0), token()), undefined, "Show Diff On Hover off");
+});
+
+test("where the staging hover offers Stage / Unstage, the Uncommitted changes note is left out (#87)", async () => {
+  // The two hovers stack. "Unstaged change · Stage change" already says the
+  // line is uncommitted; blame's note under it said it again. Wired as
+  // extension.ts wires it, against the real EditorStagingActions over a gutter
+  // that reports one unstaged change on line 3.
+  /* eslint-disable-next-line @typescript-eslint/no-require-imports */
+  const { EditorStagingActions } = require("../src/changes/editorStagingActions") as typeof import("../src/changes/editorStagingActions");
+  const s = setup();
+  const ui = start(s);
+  const dirty = doc(s.file, { text: "one\nTWO\nthree\nnew\n" });
+  dirty.version = 2;
+  const gutter = {
+    blocksFor: () => [{ head: { start: 3, end: 2 }, working: { start: 3, end: 3 }, state: "unstaged" }],
+    onDidRefresh: () => ({ dispose() {} }),
+  };
+  const staging = new EditorStagingActions(gutter as never);
+  live.push(staging);
+  (ui.c as any).yieldUncommittedHover?.((d: never, line: number) => staging.offersLinksAt(d, line));
+
+  assert.ok(staging.offersLinksAt(dirty as never, 3), "the staging hover has links on line 3");
+  assert.equal(await ui.hover.provideHover(dirty, new kit.Position(3, 0), token()), undefined, "no Uncommitted changes note beside them");
+  const committed = await ui.hover.provideHover(dirty, new kit.Position(1, 0), token());
+  assert.match(committed.contents.value, /\*\*change f\*\*/, "a committed line keeps its commit hover");
+
+  kit.settings.set("gitstudio.staging.hoverActions", false);
+  assert.equal(staging.offersLinksAt(dirty as never, 3), false);
+  const note = await ui.hover.provideHover(dirty, new kit.Position(3, 0), token());
+  assert.match(note.contents.value, /\*\*Uncommitted changes\*\*/, "with the staging hover off, the note is back");
+
+  assert.match(
+    readFileSync(join(__dirname, "..", "src", "extension.ts"), "utf8"),
+    /blame\.yieldUncommittedHover\(\(document, line\) => editorStaging\.offersLinksAt\(document, line\)\)/,
+    "extension.ts wires the two together",
+  );
 });
 
 // ── The annotate gutter ──────────────────────────────────────────────────────
@@ -564,4 +650,30 @@ test("a built-in blame the user set themselves is left alone", async () => {
   await kit.until(() => s.state.get("gitstudio.blame.disabledNativeBlame"), "marked handled");
   assert.deepEqual(kit.settingWrites, []);
   assert.equal(kit.said.length, 0);
+});
+
+// Report #100's twin here: a window reloading or closing cancels `setContext`,
+// and blame's three calls (the annotate key at start and on toggle, the
+// gutter's menu keys) left the rejection unhandled — or threw it out of the
+// Annotate command itself.
+test("a setContext the window cancels neither escapes nor breaks Annotate", async () => {
+  const vscode = require("vscode") as { commands: { executeCommand: (c: string, ...a: unknown[]) => Promise<unknown> } };
+  const real = vscode.commands.executeCommand;
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown): void => void unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  vscode.commands.executeCommand = (command: string, ...args: unknown[]) =>
+    command === "setContext" ? Promise.reject(Object.assign(new Error("Canceled"), { name: "Canceled" })) : real(command, ...args);
+  try {
+    const s = setup();
+    focus(editor(doc(s.file), 0));
+    const ui = start(s);
+    await ui.command("gitstudio.toggleFileBlame");
+    assert.equal(s.state.get("gitstudio.blame.annotateAll"), true, "the toggle still happened");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(unhandled, [], "every setContext's failure is handled where it is made");
+  } finally {
+    vscode.commands.executeCommand = real;
+    process.off("unhandledRejection", onUnhandled);
+  }
 });

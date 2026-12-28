@@ -32,6 +32,11 @@ export interface GraphCallbacks {
    *  `fullName` is the ref as the webview resolved it through the ref list;
    *  `name` is the chip's short form, for the words only. */
   onCheckoutRef(sha: string, name: string, kind: string, fullName: string): void;
+  /** "Merge <ref> into <current>" from a chip's own menu (issue #141).
+   *  `fullName` is what is merged — a branch, a remote branch or a tag. */
+  onMergeRef?(fullName: string): void;
+  /** The chip menu's "Merge <ref> into…" (issue #173): by the ref's full name. */
+  onMergeRefInto?(fullName: string): void;
   /** The history is empty (or stopped being). Lets the shell stand the details
    *  pane down instead of asking you to select a commit that doesn't exist. */
   onEmpty?(empty: boolean): void;
@@ -74,6 +79,12 @@ export class GraphMount {
         case "checkoutRef":
           cb.onCheckoutRef(action.sha, action.name, action.kind, action.fullName);
           break;
+        case "mergeRef":
+          cb.onMergeRef?.(action.fullName);
+          break;
+        case "mergeRefInto":
+          cb.onMergeRefInto?.(action.fullName);
+          break;
         case "loadMore":
           this.adapter.loadMore().catch(() => {
             /* a paging failure is non-fatal; keep what's already shown */
@@ -115,10 +126,24 @@ export class GraphMount {
           this.element.totalColumns = message.totalColumns;
           this.element.hasMore = message.hasMore;
           applyGraphInitRefs(this.element, message);
-          if (message.rows.length === 0 && !message.hasMore) {
+          // No commit and no branch, tag or remote at all: a repository just
+          // initialised, whatever scope is remembered for it.
+          const historyless = !message.head && (this.element.refList?.length ?? 0) === 0;
+          if (message.rows.length === 0 && !message.hasMore && (message.refFilter === null || historyless)) {
             // A genuinely empty history gets the crafted tile, not the shared
             // element's bare "No commits yet" — consistent with every other view.
             this.renderEmpty();
+            cb.onEmpty?.(true);
+          } else if (message.rows.length === 0 && !message.hasMore) {
+            // Empty under a SCOPE — "Current branch" on a branch with no
+            // commits yet (an orphan, or an init + fetch), whose repository
+            // has history on other branches (crash report #97). The tile
+            // replaced the whole graph, the "Show branches" picker with it,
+            // and every reload walks the same remembered scope, so the other
+            // branches could not be reached from here at all. The element's
+            // own empty state keeps its header, and the picker in it.
+            if (this.element.parentNode !== this.container) this.container.replaceChildren(this.element);
+            this.element.status = "empty";
             cb.onEmpty?.(true);
           } else {
             this.element.status = message.rows.length === 0 ? "empty" : "ready";

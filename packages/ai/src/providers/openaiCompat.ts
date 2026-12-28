@@ -9,7 +9,11 @@
 // the tool-calling path is non-streaming (simpler and reliable for the agent
 // loop, where we need the fully-assembled tool_calls before executing them).
 
-import { OpenAiSseParser } from "@gitstudio/engine/ai/aiCore";
+import {
+  OpenAiSseParser,
+  isOpenAiReasoningModel as isReasoningModel,
+  openAiReasoningEffort,
+} from "@gitstudio/engine/ai/aiCore";
 import {
   AiError,
   type ChatMessage,
@@ -20,6 +24,7 @@ import {
   type ToolCall,
 } from "../types";
 import * as l10n from "@vscode/l10n";
+import { networkReason } from "../networkReason";
 
 export interface OpenAiCompatOptions {
   baseUrl: string;
@@ -104,8 +109,15 @@ export class OpenAiCompatProvider implements Provider {
     const body: Record<string, unknown> = {
       model,
       messages: this.toWire(messages),
-      max_tokens: opts.maxTokens ?? (opts.model === "fast" ? 512 : 1024),
     };
+    const cap = opts.maxTokens ?? (opts.model === "fast" ? 512 : 1024);
+    // OpenAI's reasoning models answer `max_tokens` with HTTP 400; they take
+    // `max_completion_tokens`. Everyone else keeps the field they all accept.
+    body[isOpenAiReasoningModel(model) ? "max_completion_tokens" : "max_tokens"] = cap;
+    const effort = reasoningEffort(model, opts.thinking, this.opts.baseUrl);
+    if (effort) {
+      body.reasoning_effort = effort;
+    }
     if (typeof opts.temperature === "number") {
       body.temperature = opts.temperature;
     }
@@ -142,10 +154,10 @@ export class OpenAiCompatProvider implements Provider {
       if (isAbort(err)) {
         throw new AiError(l10n.t("Request cancelled."));
       }
-      throw new AiError(l10n.t("Couldn't reach {0} — is the endpoint reachable?", hostOf(this.opts.baseUrl)), undefined, true);
+      throw unreachable(this.opts.baseUrl, err);
     }
     if (!res.ok) {
-      throw httpError(res.status, hostOf(this.opts.baseUrl));
+      throw await httpFailure(res, hostOf(this.opts.baseUrl));
     }
     const json = (await res.json()) as OpenAiResponse;
     const choice = json.choices?.[0];
@@ -187,10 +199,10 @@ export class OpenAiCompatProvider implements Provider {
       if (isAbort(err)) {
         return null;
       }
-      throw new AiError(l10n.t("Couldn't reach {0} — is the endpoint reachable?", hostOf(this.opts.baseUrl)), undefined, true);
+      throw unreachable(this.opts.baseUrl, err);
     }
     if (!res.ok) {
-      throw httpError(res.status, hostOf(this.opts.baseUrl));
+      throw await httpFailure(res, hostOf(this.opts.baseUrl));
     }
     const reader = res.body?.getReader();
     if (!reader) {
@@ -250,10 +262,10 @@ export class OpenAiCompatProvider implements Provider {
       if (isAbort(err)) {
         return { text: "", toolCalls: [], stopReason: "stop" };
       }
-      throw new AiError(l10n.t("Couldn't reach {0} — is the endpoint reachable?", hostOf(this.opts.baseUrl)), undefined, true);
+      throw unreachable(this.opts.baseUrl, err);
     }
     if (!res.ok) {
-      throw httpError(res.status, hostOf(this.opts.baseUrl));
+      throw await httpFailure(res, hostOf(this.opts.baseUrl));
     }
     const reader = res.body?.getReader();
     if (!reader) {
@@ -380,6 +392,67 @@ function mapFinish(reason: string | undefined, hadTools: boolean): StopReason {
   }
 }
 
+/** Shared with the extension's provider: see @gitstudio/engine/ai/aiCore. */
+export function isOpenAiReasoningModel(model: string): boolean {
+  return isReasoningModel(model);
+}
+
+/** The `reasoning_effort` to send, if any (see openAiReasoningEffort). */
+export function reasoningEffort(
+  model: string,
+  thinking: ChatOptions["thinking"],
+  baseUrl: string,
+): "low" | "high" | undefined {
+  return openAiReasoningEffort(model, thinking, baseUrl);
+}
+
+/** The provider's own error body: `{error}` (OpenAI) or `[{error}]` (Google). */
+interface ProviderErrorBody {
+  message?: string;
+  status?: string;
+  details?: Array<{ reason?: string }>;
+}
+
+async function readErrorBody(res: Response): Promise<ProviderErrorBody | undefined> {
+  try {
+    const raw = (await res.json()) as unknown;
+    const first = Array.isArray(raw) ? raw[0] : raw;
+    const err = (first as { error?: unknown } | null)?.error;
+    return err && typeof err === "object" ? (err as ProviderErrorBody) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A non-2xx answer as an AiError. Google answers a bad key, and a request from
+ * a region or project it does not serve, with HTTP 400 — the status a request
+ * WE built wrong also gets — so its body is what tells them apart.
+ */
+async function httpFailure(res: Response, host: string): Promise<AiError> {
+  if (res.status === 400) {
+    const body = await readErrorBody(res);
+    const reasons = (body?.details ?? []).map((d) => d?.reason);
+    if (reasons.includes("API_KEY_INVALID") || /API key not valid/i.test(body?.message ?? "")) {
+      return new AiError(
+        l10n.t("{0} rejected the API key (HTTP {1}). Check the key in Settings ▸ AI.", host, res.status),
+        res.status,
+        false,
+        true,
+      );
+    }
+    if (body?.status === "FAILED_PRECONDITION" && typeof body.message === "string" && body.message.trim()) {
+      return new AiError(
+        l10n.t("{0} refused the request: {1}", host, body.message.trim().slice(0, 200)),
+        res.status,
+        false,
+        true,
+      );
+    }
+  }
+  return httpError(res.status, host);
+}
+
 function httpError(status: number, host: string): AiError {
   switch (status) {
     case 401:
@@ -400,6 +473,18 @@ function hostOf(url: string): string {
   } catch {
     return url;
   }
+}
+
+/** The network failed before any answer. Says why, when the error says (#133). */
+function unreachable(baseUrl: string, err: unknown): AiError {
+  const reason = networkReason(err);
+  return new AiError(
+    reason
+      ? l10n.t("Couldn't reach {0} ({1}) — is the endpoint reachable?", hostOf(baseUrl), reason)
+      : l10n.t("Couldn't reach {0} — is the endpoint reachable?", hostOf(baseUrl)),
+    undefined,
+    true,
+  );
 }
 
 function isAbort(err: unknown): boolean {

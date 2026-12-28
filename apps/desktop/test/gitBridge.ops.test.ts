@@ -4,6 +4,7 @@ import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initRepo, bareRemote, gitIn, type BridgeRepo } from "./gitBridgeFixture";
+import { reportableResultMessage } from "../src/main/expectedError";
 
 // The graph's commit menu, the Branches view's tag and push verbs, the
 // operation banner's verbs, and the conflict dashboard's writes — each checked
@@ -79,6 +80,84 @@ test("branch and tag from the commit menu are made at that commit", async () => 
   assert.match(bad.message ?? "", /not a valid branch name/);
 });
 
+test("tag and branch on a commit the repository does not have are refused before git, expected", async () => {
+  // git tag never reads a full sha's object: it failed writing the ref, with
+  // "trying to write ref … with nonexistent object", and was crash-reported.
+  const t = repo();
+  threeCommits(t);
+  const ghost = "f".repeat(40);
+  for (const action of ["tag", "branch"] as const) {
+    const res = await t.bridge.commitAction({ action, sha: ghost, name: "ghost-ref" });
+    assert.equal(res.ok, false);
+    assert.equal(res.expected, true, "not a crash");
+    assert.match(res.message ?? "", /isn't in this repository's local history/);
+  }
+  assert.equal(t.git("tag", "--list").trim(), "");
+  assert.equal(t.git("branch", "--list", "ghost-ref").trim(), "");
+});
+
+/** main with `side` merged into it (--no-ff); returns the merge and its parents. */
+function mergedSide(t: BridgeRepo): { first: string; merge: string; mainTip: string; sideTip: string } {
+  const [first] = separateCommits(t);
+  const mainTip = head(t);
+  t.git("checkout", "-q", "-b", "side", first);
+  t.write("side.txt", "side\n");
+  const sideTip = t.commitAll("side work");
+  t.git("checkout", "-q", "main");
+  t.git("merge", "-q", "--no-ff", "--no-edit", "side");
+  return { first, merge: head(t), mainTip, sideTip };
+}
+
+test("cherry-pick or revert of one merge commit without a side answers its parents, expected, before git runs", async () => {
+  const t = repo();
+  const { first, merge, mainTip, sideTip } = mergedSide(t);
+  t.git("checkout", "-q", "-b", "target", first);
+  const before = head(t);
+  const pick = await t.bridge.commitAction({ action: "cherry-pick", sha: merge });
+  assert.equal(pick.ok, false);
+  assert.equal(pick.expected, true);
+  assert.match(pick.message ?? "", new RegExp(`git cherry-pick -m 1 ${merge.slice(0, 7)}`));
+  // What the renderer asks with: git's parent order, each with its subject.
+  assert.deepEqual(pick.mergeSides?.parents.map((p) => p.sha), [mainTip, sideTip]);
+  assert.equal(pick.mergeSides?.parents[1]?.subject, "side work");
+  const back = await t.bridge.commitAction({ action: "revert", sha: merge });
+  assert.equal(back.expected, true);
+  assert.ok(back.mergeSides, "a revert asks the same question");
+  assert.match(back.message ?? "", /git revert -m 1/);
+  assert.equal(head(t), before, "nothing ran");
+  // An ordinary commit is never asked about.
+  const plain = await t.bridge.commitAction({ action: "cherry-pick", sha: sideTip });
+  assert.equal(plain.mergeSides, undefined);
+});
+
+test("with its side chosen, a merge commit is cherry-picked and reverted (-m)", async () => {
+  const t = repo();
+  const { first, merge } = mergedSide(t);
+  t.git("checkout", "-q", "-b", "target", first);
+  const pick = await t.bridge.commitAction({ action: "cherry-pick", sha: merge, mainline: 1 });
+  assert.equal(pick.ok, true, pick.message);
+  assert.equal(t.git("show", "HEAD:side.txt"), "side\n", "parent 1: the changes that were merged in");
+
+  t.git("checkout", "-q", "main");
+  const back = await t.bridge.commitAction({ action: "revert", sha: merge, mainline: 1 });
+  assert.equal(back.ok, true, back.message);
+  assert.equal(t.git("ls-tree", "--name-only", "HEAD", "side.txt").trim(), "", "parent 1 kept: the merge undone");
+});
+
+test("a side that is not one of the merge's parents is refused, never guessed at", async () => {
+  const t = repo();
+  const { first, merge } = mergedSide(t);
+  t.git("checkout", "-q", "-b", "target", first);
+  const before = head(t);
+  for (const mainline of [0, 3, 1.5]) {
+    const res = await t.bridge.commitAction({ action: "cherry-pick", sha: merge, mainline });
+    assert.equal(res.ok, false);
+    assert.equal(res.mergeSides, undefined, `mainline ${mainline}`);
+    assert.notEqual(res.expected, true, "our request was wrong: reported");
+  }
+  assert.equal(head(t), before);
+});
+
 test("the commit menu refuses option-shaped values and runs nothing for copy-sha", async () => {
   const t = repo();
   const [first] = threeCommits(t);
@@ -123,6 +202,36 @@ test("a cherry-pick that stops on a conflict says so as a state, with the confli
   assert.equal(abort.ok, true, abort.message);
   assert.equal((await t.bridge.opState()).kind, null);
   assert.equal(readFileSync(join(t.repo, "a.txt"), "utf8"), "main\n");
+});
+
+// Report #94: picking a commit the branch already has. git stops with
+// "The previous cherry-pick is now empty…" and nothing unmerged, and the graph's
+// Cherry-pick filed that as a crash of "Commit action" on every press: staged()
+// knew the sentence, and commitAction never went through staged().
+test("a cherry-pick of a change the branch already has is a pause, not a crash", async () => {
+  const t = repo();
+  t.write("a.txt", "base\n");
+  t.commitAll("base");
+  t.git("checkout", "-q", "-b", "topic");
+  t.write("a.txt", "same\n");
+  const pick = t.commitAll("topic edit");
+  t.git("checkout", "-q", "main");
+  t.write("a.txt", "same\n");
+  t.commitAll("the same edit, made here too");
+  const res = await t.bridge.commitAction({ action: "cherry-pick", sha: pick });
+  assert.equal(res.ok, false);
+  assert.equal(res.expected, true, "the user's to decide: skip it, or commit it empty");
+  assert.equal(res.changed, true, "a cherry-pick is now in progress");
+  assert.match(res.message ?? "", /empty/i, "git's explanation, not a blank toast");
+  assert.equal(reportableResultMessage(res), undefined, "never filed");
+  assert.equal((await t.bridge.opState()).kind, "cherry-pick");
+  assert.equal((await t.bridge.cherryPickAbort()).ok, true);
+
+  // …while a pick git refuses outright, stopping nothing, still reports.
+  const gone = await t.bridge.commitAction({ action: "cherry-pick", sha: "0".repeat(40) });
+  assert.equal(gone.ok, false);
+  assert.notEqual(gone.expected, true);
+  assert.ok(reportableResultMessage(gone), "filed");
 });
 
 test("checkout of a ref refuses an option-shaped name and a request without its full name", async () => {
@@ -441,8 +550,11 @@ test("continuing a rebase when none is running is a stated failure, not a crash"
   threeCommits(t);
   const res = await t.bridge.rebaseContinue();
   assert.equal(res.ok, false);
-  assert.ok((res.message ?? "").length > 0);
-  assert.equal(res.expected, false, "not stopped — nothing is waiting on the user");
+  assert.match(res.message ?? "", /No rebase is in progress/);
+  // A Continue pressed after the rebase ended elsewhere is a stale banner,
+  // not a defect: never crash-reported, and `changed` has the views re-read.
+  assert.equal(res.expected, true, "not a crash");
+  assert.equal(res.changed, true);
 });
 
 test("a rebase runner that throws is reported with its message", async () => {

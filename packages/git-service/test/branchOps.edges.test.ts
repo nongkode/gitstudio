@@ -102,6 +102,25 @@ test("setUpstream points a branch at a remote-tracking ref given by full name; a
   assert.deepEqual(await ops.upstreamOf("master"), { remote: "origin", branch: "elsewhere" }, "unchanged");
 });
 
+test("setUpstream on a branch that pulled from several branches leaves exactly the one chosen", async () => {
+  // git --set-upstream-to ADDS to a multi-valued branch.<name>.merge and says
+  // it worked; the pull then still fails "Cannot fast-forward to multiple
+  // branches" — the very thing the pull's message sends the user here to fix.
+  const { r, B } = scene("setupstream-several");
+  server(r, "setupstream-several");
+  r.git("push", "-q", "origin", `${B}:refs/heads/one`, `${B}:refs/heads/two`);
+  r.git("fetch", "-q", "origin");
+  r.git("config", "branch.master.remote", "origin");
+  r.git("config", "branch.master.merge", "refs/heads/one");
+  r.git("config", "--add", "branch.master.merge", "refs/heads/two");
+  const ops = r.ctx().branches;
+  for (const pick of ["two", "one"]) {
+    const ok = await ops.setUpstream("master", `refs/remotes/origin/${pick}`);
+    assert.equal(ok.ok, true, ok.stderr);
+    assert.equal(r.git("config", "--get-all", "branch.master.merge").trim(), `refs/heads/${pick}`, `picked ${pick}`);
+  }
+});
+
 test("mergeArgs names a remote-tracking branch the way git would, and adds no message for what it can't name", async () => {
   const { r, A } = scene("mergeargs");
   server(r, "mergeargs");
@@ -122,6 +141,22 @@ test("mergeArgs names a remote-tracking branch the way git would, and adds no me
   assert.deepEqual(await ops.mergeArgs("refs/heads/", { ffOnly: true }), ["merge", "--ff-only", "refs/heads/"], "no name under the namespace");
   assert.deepEqual(await ops.mergeArgs("refs/heads/missing"), ["merge", "refs/heads/missing"], "a ref git can't resolve: git reports it");
   assert.deepEqual(await ops.mergeArgs("topic"), ["merge", "topic"], "a short name is git's to name");
+});
+
+test("mergeArgs names a tag the way `git merge v1` does — an annotated tag's message included (issue #141)", async () => {
+  const { r, A } = scene("mergetag");
+  const tree = r.git("rev-parse", `${A}^{tree}`).trim();
+  const tagged = r.git("commit-tree", tree, "-p", A, "-m", "tagged work").trim();
+  r.git("tag", "-a", "v1", "-m", "release one", tagged);
+  r.git("tag", "v1-light", tagged);
+  const ops = r.ctx().branches;
+  assert.deepEqual(await ops.mergeArgs("refs/tags/v1"), ["merge", "--no-log", "-m", "Merge tag 'v1'\n\nrelease one", "refs/tags/v1"]);
+  assert.deepEqual(await ops.mergeArgs("refs/tags/v1-light"), ["merge", "--no-log", "-m", "Merge tag 'v1-light'", "refs/tags/v1-light"]);
+  assert.deepEqual(await ops.mergeArgs("refs/tags/gone"), ["merge", "refs/tags/gone"], "a tag git can't resolve: git reports it");
+  // …and the merge it runs records exactly that, never "Merge tag 'refs/tags/v1'".
+  const res = await ops.merge("refs/tags/v1");
+  assert.equal(res.ok, true, res.stderr);
+  assert.equal(r.git("log", "-1", "--format=%B").trim(), "Merge tag 'v1'\n\nrelease one");
 });
 
 test("merge of a full branch name beside a same-named tag merges the BRANCH, recorded under its plain name", async () => {

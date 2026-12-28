@@ -8,6 +8,7 @@
 // speaks openai-compat (Gemini exposes a compat endpoint; local servers too).
 
 import type { ModelTier } from "./types";
+import { PROVIDER_DEFAULT_MODELS } from "@gitstudio/engine/ai/providerDefaults";
 import * as l10n from "@vscode/l10n";
 
 /**
@@ -57,7 +58,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     blurb: l10n.t("Claude Opus, Sonnet & Haiku — strongest for code & agentic work."),
     wire: "anthropic",
     baseUrl: "https://api.anthropic.com",
-    models: { fast: "claude-haiku-4-5", mid: "claude-sonnet-4-6", deep: "claude-opus-4-8" },
+    models: PROVIDER_DEFAULT_MODELS.anthropic,
     needsKey: true,
     keyUrl: "https://console.anthropic.com/settings/keys",
     icon: "sparkle",
@@ -65,10 +66,10 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   {
     id: "openai",
     label: "OpenAI",
-    blurb: l10n.t("GPT-4o / o-series via the OpenAI API."),
+    blurb: l10n.t("GPT models via the OpenAI API."),
     wire: "openai-compat",
     baseUrl: "https://api.openai.com/v1",
-    models: { fast: "gpt-4o-mini", mid: "gpt-4o", deep: "gpt-4o" },
+    models: PROVIDER_DEFAULT_MODELS.openai,
     needsKey: true,
     keyUrl: "https://platform.openai.com/api-keys",
     icon: "sparkle",
@@ -118,11 +119,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     blurb: l10n.t("One key, hundreds of models (Claude, GPT, Llama, Gemini, …)."),
     wire: "openai-compat",
     baseUrl: "https://openrouter.ai/api/v1",
-    models: {
-      fast: "anthropic/claude-haiku-4-5",
-      mid: "anthropic/claude-sonnet-4-6",
-      deep: "anthropic/claude-opus-4-8",
-    },
+    models: PROVIDER_DEFAULT_MODELS.openrouter,
     needsKey: true,
     keyUrl: "https://openrouter.ai/keys",
     icon: "globe",
@@ -130,10 +127,10 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   {
     id: "google",
     label: l10n.t("Google Gemini"),
-    blurb: l10n.t("Gemini 2.5 Pro & Flash via the OpenAI-compatible endpoint."),
+    blurb: l10n.t("Gemini Flash models via the OpenAI-compatible endpoint."),
     wire: "openai-compat",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-    models: { fast: "gemini-2.5-flash", mid: "gemini-2.5-flash", deep: "gemini-2.5-pro" },
+    models: PROVIDER_DEFAULT_MODELS.google,
     needsKey: true,
     keyUrl: "https://aistudio.google.com/apikey",
     icon: "sparkle",
@@ -144,11 +141,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     blurb: l10n.t("Open models at very low latency."),
     wire: "openai-compat",
     baseUrl: "https://api.groq.com/openai/v1",
-    models: {
-      fast: "llama-3.1-8b-instant",
-      mid: "llama-3.3-70b-versatile",
-      deep: "llama-3.3-70b-versatile",
-    },
+    models: PROVIDER_DEFAULT_MODELS.groq,
     needsKey: true,
     keyUrl: "https://console.groq.com/keys",
     icon: "zap",
@@ -159,7 +152,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     blurb: l10n.t("Mistral & Codestral models."),
     wire: "openai-compat",
     baseUrl: "https://api.mistral.ai/v1",
-    models: { fast: "mistral-small-latest", mid: "mistral-large-latest", deep: "mistral-large-latest" },
+    models: PROVIDER_DEFAULT_MODELS.mistral,
     needsKey: true,
     keyUrl: "https://console.mistral.ai/api-keys",
     icon: "sparkle",
@@ -170,7 +163,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     blurb: l10n.t("Grok models from xAI."),
     wire: "openai-compat",
     baseUrl: "https://api.x.ai/v1",
-    models: { fast: "grok-3-mini", mid: "grok-3", deep: "grok-4" },
+    models: PROVIDER_DEFAULT_MODELS.xai,
     needsKey: true,
     keyUrl: "https://console.x.ai",
     icon: "sparkle",
@@ -178,10 +171,10 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   {
     id: "deepseek",
     label: "DeepSeek",
-    blurb: l10n.t("DeepSeek-V3 chat & R1 reasoning."),
+    blurb: l10n.t("DeepSeek's Flash and Pro models."),
     wire: "openai-compat",
     baseUrl: "https://api.deepseek.com",
-    models: { fast: "deepseek-chat", mid: "deepseek-chat", deep: "deepseek-reasoner" },
+    models: PROVIDER_DEFAULT_MODELS.deepseek,
     needsKey: true,
     keyUrl: "https://platform.deepseek.com/api_keys",
     icon: "sparkle",
@@ -192,11 +185,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     blurb: l10n.t("A broad catalog of open models."),
     wire: "openai-compat",
     baseUrl: "https://api.together.xyz/v1",
-    models: {
-      fast: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-      mid: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-      deep: "deepseek-ai/DeepSeek-V3",
-    },
+    models: PROVIDER_DEFAULT_MODELS.together,
     needsKey: true,
     keyUrl: "https://api.together.xyz/settings/api-keys",
     icon: "globe",
@@ -207,7 +196,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     blurb: l10n.t("Run models on your own machine — fully private, no key."),
     wire: "openai-compat",
     baseUrl: "http://localhost:11434/v1",
-    models: { fast: "llama3.2", mid: "qwen2.5-coder", deep: "qwen2.5-coder:32b" },
+    models: PROVIDER_DEFAULT_MODELS.ollama,
     needsKey: false,
     local: true,
     keyUrl: "https://ollama.com/download",
@@ -220,7 +209,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     blurb: l10n.t("Local models via LM Studio's server — private, no key."),
     wire: "openai-compat",
     baseUrl: "http://localhost:1234/v1",
-    models: { fast: "local-model", mid: "local-model", deep: "local-model" },
+    models: PROVIDER_DEFAULT_MODELS.lmstudio,
     needsKey: false,
     local: true,
     keyUrl: "https://lmstudio.ai",
@@ -233,7 +222,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     blurb: l10n.t("OpenAI models hosted in your Azure tenant."),
     wire: "openai-compat",
     baseUrl: "https://YOUR-RESOURCE.openai.azure.com/openai/deployments/YOUR-DEPLOYMENT",
-    models: { fast: "gpt-4o-mini", mid: "gpt-4o", deep: "gpt-4o" },
+    models: PROVIDER_DEFAULT_MODELS.azure,
     needsKey: true,
     keyUrl: "https://portal.azure.com",
     icon: "azure",
@@ -268,19 +257,45 @@ export function presetById(id: string): ProviderPreset {
 export const KNOWN_MODELS: Record<string, string[]> = {
   anthropic: ["claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5"],
   "claude-code": ["opus", "sonnet", "haiku"],
-  openai: ["gpt-4o", "gpt-4o-mini", "o3", "o3-mini"],
+  openai: ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-astra"],
   codex: ["gpt-5-codex", "o3", "o4-mini"],
   openrouter: ["anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-8", "openai/gpt-4o"],
-  google: ["gemini-2.5-pro", "gemini-2.5-flash"],
+  google: ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
   "gemini-cli": ["gemini-2.5-pro", "gemini-2.5-flash"],
-  groq: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+  groq: ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
   mistral: ["mistral-large-latest", "mistral-small-latest", "codestral-latest"],
   xai: ["grok-4", "grok-3", "grok-3-mini"],
-  deepseek: ["deepseek-chat", "deepseek-reasoner"],
-  together: ["meta-llama/Llama-3.3-70B-Instruct-Turbo", "deepseek-ai/DeepSeek-V3"],
+  deepseek: ["deepseek-flash", "deepseek-v4-pro"],
+  together: ["openai/gpt-oss-120b", "deepseek-ai/DeepSeek-V4-Pro-0813"],
   lmstudio: ["local-model"],
 };
 
 export function knownModels(preset: string): string[] {
   return KNOWN_MODELS[preset] ?? [];
 }
+
+/**
+ * Earlier defaults of a preset whose provider has since retired or deprecated
+ * them. A connection copies its preset's models when it is made, so without
+ * this a retired default would answer 404 for that user forever (the Gemini
+ * and Groq "Ai test" reports). Only a tier still holding EXACTLY the old
+ * default for that tier is moved on — an id the user chose is theirs.
+ */
+export const RETIRED_DEFAULTS: Record<string, ReadonlyArray<Record<ModelTier, string>>> = {
+  // Deprecated 2026-10-14, removed 2027-01-14; replacement gpt-6-luna.
+  openai: [{ fast: "gpt-4o-mini", mid: "gpt-4o", deep: "gpt-4o" }],
+  // Deprecated; no longer served to new users, shut down 2026-12-01.
+  google: [{ fast: "gemini-2.5-flash", mid: "gemini-2.5-flash", deep: "gemini-2.5-pro" }],
+  // Shut down 2026-08-16 for free and developer tiers.
+  groq: [{ fast: "llama-3.1-8b-instant", mid: "llama-3.3-70b-versatile", deep: "llama-3.3-70b-versatile" }],
+  // Retired 2026-07-24.
+  deepseek: [{ fast: "deepseek-chat", mid: "deepseek-chat", deep: "deepseek-reasoner" }],
+  // Llama 3.3 Turbo left serverless 2026-10-22; DeepSeek-V3 is a redirect.
+  together: [
+    {
+      fast: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+      mid: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+      deep: "deepseek-ai/DeepSeek-V3",
+    },
+  ],
+};

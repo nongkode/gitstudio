@@ -2,10 +2,12 @@ import * as vscode from "vscode";
 import { relative } from "node:path";
 import type { BlameResult, BlameCommit } from "@gitstudio/git-service/index";
 import { UNCOMMITTED_SHA } from "@gitstudio/git-service/index";
+import { BlameNotCommittedError } from "@gitstudio/git-service/BlameProvider";
 import type { RepoManager, RepoEntry } from "../git/repoManager";
 import { touches } from "../git/repoChange";
 import { notice, notifyCopied } from "../ui/notify";
 import { relativeTime } from "../util/relativeTime";
+import { setContext } from "../util/setContext";
 import { commitWebUrlIn } from "../util/remoteUrl";
 import { blameChangeSides, openSidesDiff, toRevisionUri } from "../history/revisionContentProvider";
 import * as l10n from "@vscode/l10n";
@@ -49,6 +51,14 @@ export class BlameController implements vscode.Disposable {
     string,
     { version: number; result: Promise<BlameResult | undefined> }
   >();
+  /**
+   * Documents git cannot blame because they are not in HEAD (untracked).
+   * Not asked again — every edit used to spawn a blame that failed and
+   * logged it (#115) — until git reports a change in the repository.
+   */
+  private readonly notInHead = new Set<string>();
+  /** Bumped on every repository change, so an answer from before it is not kept. */
+  private gitEpoch = 0;
 
   // Full-file annotation state, per editor (by document uri string).
   private readonly annotated = new Map<string, vscode.TextEditorDecorationType>();
@@ -95,11 +105,7 @@ export class BlameController implements vscode.Disposable {
     this.annotateAll = context.globalState.get<boolean>(BlameController.ANNOTATE_KEY, false);
     // Always publish the key — the annotation submenu's `when` clause reads it,
     // and an explicit false is clearer than relying on undefined being falsy.
-    void vscode.commands.executeCommand(
-      "setContext",
-      "gitstudio.blameAnnotated",
-      this.annotateAll,
-    );
+    void setContext("gitstudio.blameAnnotated", this.annotateAll);
     if (this.annotateAll) {
       const active = vscode.window.activeTextEditor;
       if (active) {
@@ -146,6 +152,7 @@ export class BlameController implements vscode.Disposable {
       vscode.workspace.onDidCloseTextDocument((doc) => {
         const key = doc.uri.toString();
         this.blameCache.delete(key);
+        this.notInHead.delete(key);
         // Annotate mode creates a decoration type per opened file; without this
         // the map (and its types) grow for every file visited in the session.
         const type = this.annotated.get(key);
@@ -215,6 +222,13 @@ export class BlameController implements vscode.Disposable {
       // checkout, a rebase), not when a file is saved — a file's own edits
       // already drop its entry (keyed by document version, above). It used
       // to drop EVERY file's blame on each save and window focus.
+      // Any change git reports — a commit, or a `git add`, after which git
+      // blames the file from the index — may have put a file that was not in
+      // HEAD where blame can see it: ask again once, not on every keystroke.
+      this.repos.onDidChange(() => {
+        this.notInHead.clear();
+        this.gitEpoch++;
+      }),
       this.repos.onDidChange((e) => {
         if (!touches(e, "refs", "operation", "repos")) {
           return;
@@ -361,11 +375,7 @@ export class BlameController implements vscode.Disposable {
   private async toggleFileBlame(): Promise<void> {
     this.annotateAll = !this.annotateAll;
     await this.context.globalState.update(BlameController.ANNOTATE_KEY, this.annotateAll);
-    await vscode.commands.executeCommand(
-      "setContext",
-      "gitstudio.blameAnnotated",
-      this.annotateAll,
-    );
+    await setContext("gitstudio.blameAnnotated", this.annotateAll);
 
     if (!this.annotateAll) {
       this.clearAllAnnotations();
@@ -541,8 +551,8 @@ export class BlameController implements vscode.Disposable {
    */
   private async syncMenuContexts(): Promise<void> {
     const opts = gutterOptions();
-    const set = (key: string, value: unknown): Thenable<unknown> =>
-      vscode.commands.executeCommand("setContext", key, value);
+    // setContext never rejects: a window closing cancels the call (report #100).
+    const set = (key: string, value: unknown): Promise<void> => setContext(key, value);
     await Promise.all([
       ...GUTTER_FIELDS.map((f) => set(`gitstudio.blame.f.${f}`, opts.fields.includes(f))),
       set("gitstudio.blame.c", opts.colors),
@@ -633,6 +643,25 @@ export class BlameController implements vscode.Disposable {
     return this.annotateAll || this.annotated.has(uri.toString());
   }
 
+  /** See yieldUncommittedHover. */
+  private uncommittedHoverYields: (document: vscode.TextDocument, line: number) => boolean = () => false;
+
+  /**
+   * Lets another hover take an uncommitted line: while `yields` says so, the
+   * hover leaves out its "Uncommitted changes" note. The staging hover's
+   * "Unstaged change · Stage change" already says the line is uncommitted, and
+   * says what to do about it (#87); the note under it only repeated it. A
+   * committed line keeps its commit hover whatever `yields` says.
+   */
+  public yieldUncommittedHover(yields: (document: vscode.TextDocument, line: number) => boolean): void {
+    this.uncommittedHoverYields = yields;
+  }
+
+  /** Whether the hover leaves the uncommitted `line` of `document` to another hover. */
+  public uncommittedHoverYieldsAt(document: vscode.TextDocument, line: number): boolean {
+    return this.uncommittedHoverYields(document, line);
+  }
+
   /**
    * Clicking an annotation opens that commit in the Commit panel — the JetBrains
    * behaviour. VS Code gives decorations no click event, so we infer it: a MOUSE
@@ -697,6 +726,7 @@ export class BlameController implements vscode.Disposable {
       rel,
       blameChangeSides(at.commit, rel),
       `${rel.split("/").pop()} (${short(at.commit.sha)})`,
+      "blame",
     );
   }
 
@@ -801,6 +831,9 @@ export class BlameController implements vscode.Disposable {
       return undefined;
     }
     const key = document.uri.toString();
+    if (this.notInHead.has(key)) {
+      return undefined;
+    }
     const cached = this.blameCache.get(key);
     if (cached && cached.version === document.version) {
       return cached.result;
@@ -813,11 +846,15 @@ export class BlameController implements vscode.Disposable {
     }
     // Feed the live (possibly dirty) buffer so blame matches what's on screen.
     const contents = document.isDirty ? document.getText() : undefined;
+    const epoch = this.gitEpoch;
 
     const promise = ctx.ctx.blame
       .blameFile(relPath, { contents, signal: controller.signal })
       .catch((e: unknown) => {
-        if (!controller.signal.aborted) {
+        if (e instanceof BlameNotCommittedError) {
+          // Expected, not a failure: there is no history to show yet.
+          if (epoch === this.gitEpoch) this.notInHead.add(key);
+        } else if (!controller.signal.aborted) {
           const msg = e instanceof Error ? e.message : String(e);
           this.log?.(l10n.t("blame failed for {0}: {1}", relPath, msg));
           console.error("[GitStudio] blame failed", e);
@@ -928,6 +965,9 @@ class BlameHoverProvider implements vscode.HoverProvider {
     }
     const commit = commitForLine(blame, position.line);
     if (!commit) {
+      return undefined;
+    }
+    if (commit.sha === UNCOMMITTED_SHA && this.controller.uncommittedHoverYieldsAt(document, position.line)) {
       return undefined;
     }
     return new vscode.Hover(hoverMarkdown(commit), document.lineAt(position.line).range);

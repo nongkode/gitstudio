@@ -61,11 +61,16 @@ Explorer comparisons, history and `vscode.diff`), enable
 `gitstudio.merge.useAsDefaultDiffViewer` in Settings. It is off by default and
 independent of conflict auto-open. With the standalone Merge Studio extension,
 use `jbMerge.useAsDefaultDiffViewer` instead. If both are enabled, GitStudio
-handles diffs. Diffs GitStudio opens from its own views (Changes, Commit
-Graph, history, compare, pull requests) keep VS Code's diff editor, with its
-staging tools. So do binary and custom-editor diffs, diffs of other extensions'
-own documents (pull request reviews, AI edits), and a comparison that cannot
-be loaded. This uses VS Code's stable tab API,
+handles diffs. Once it is on, the comparison opens everywhere: for the diffs
+VS Code and other extensions open, and for GitStudio's own Changes list, Commit
+Graph, stashes, history, blame, compare, worktrees and push review. To use it
+only in some of those places, untick the others in
+`gitstudio.diff.comparisonIn`: for instance untick `changes` to keep VS Code's
+diff editor, with its selective-staging menu, for the Changes list. Pull
+request diffs always open in VS Code's diff editor, where their review threads
+are. So do binary and custom-editor diffs, diffs of other extensions' own
+documents (pull request reviews, AI edits), and a comparison that cannot be
+loaded. This uses VS Code's stable tab API,
 so the native diff may briefly appear before the comparison opens. Unsaved
 source tabs are kept; editing the comparison opens the writable document in
 a background text tab for normal saving and close prompts. Disable the setting
@@ -238,6 +243,30 @@ npm test && npm run check-types && npm run check-purity
 - **Webview custom editors** for rich UI (merge, graph, rebase), **providers + decorations** for ambient features (blame, history), and a **thin git service** with its own repo discovery (`git rev-parse`, symlink-safe) plus direct `.git` reads where speed matters — the views paint from local git instead of blocking on `vscode.git` activation.
 - **Strict CSP + per-load nonces** on every webview; AI keys live in SecretStorage (extension) / safeStorage (desktop) and never reach a webview.
 - **One core, two hosts.** The desktop app runs `@gitstudio/git-service` unchanged in Electron's main process and renders the same `@gitstudio/webview-ui` components the extension uses — behind the same `@gitstudio/host-bridge` protocol.
+
+## 💚 Sponsors & Supporters
+
+GitStudio is free and open source. The AI tokens, hosting and tooling behind it come out of my own pocket — sponsoring covers those costs and moves your issues and feature requests up the queue.
+
+**[Become a sponsor →](https://github.com/sponsors/antonarnaudov)**
+
+### 🏢 Company sponsors
+
+<!-- $100/mo and $250 one-time sponsors: company logo + link -->
+
+_Your company's logo could be here._
+
+### ⭐ Sponsors
+
+<!-- $50+ sponsors: avatar + link -->
+
+_Be the first._
+
+### 📜 Supporters
+
+<!-- $10+ sponsors: name -->
+
+_Be the first._
 
 ## License
 

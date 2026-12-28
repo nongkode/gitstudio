@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { failed, notice } from "../ui/notify";
-import { promptPick } from "../ui/dialogs";
+import { promptPickWithButtons } from "../ui/dialogs";
 import type { FileHistoryEntry } from "@gitstudio/git-service/index";
 import type { RepoManager, RepoEntry } from "../git/repoManager";
 import { relativeTime } from "../util/relativeTime";
@@ -11,9 +11,10 @@ import {
   fromRevisionUri,
   REVISION_SCHEME,
 } from "./revisionContentProvider";
-import { resolveActiveFile } from "./historyContext";
+import { resolveActiveFile, resolveFile } from "./historyContext";
 import { fromGitUriQuery, revOfGitRef } from "../changes/nativeDiffSides";
 import { relativeInside } from "../util/repoScope";
+import { SHOW_IN_GRAPH_BUTTON, revealInGraph, showInGraphButton } from "./revealInGraph";
 import * as l10n from "@vscode/l10n";
 
 /** A resolved working-tree file, plus the rev when invoked from a diff editor. */
@@ -79,12 +80,17 @@ export class RevisionNavigator implements vscode.Disposable {
     if (!picked) {
       return;
     }
+    if (picked.button === SHOW_IN_GRAPH_BUTTON) {
+      await revealInGraph(this.repos, entry, picked.entry.sha);
+      return;
+    }
     this.cursors.set(this.key(root, rel), picked.index);
     await openSidesDiff(
       root,
       rel,
       historyChangeSides(picked.entry),
       `${baseName(rel)} (${picked.entry.shortSha})`,
+      "history",
     );
   }
 
@@ -146,6 +152,7 @@ export class RevisionNavigator implements vscode.Disposable {
       rel,
       historyChangeSides(target),
       `${baseName(rel)} (${target.shortSha})`,
+      "history",
     );
   }
 
@@ -177,7 +184,10 @@ export class RevisionNavigator implements vscode.Disposable {
       }
     }
 
-    const file = resolveActiveFile(this.repos);
+    // A file the command was invoked ON — the Explorer's, an editor title's,
+    // or a changed file's menu in the Commit Graph (#172) — is that file, not
+    // whatever editor happens to be active.
+    const file = resource?.scheme === "file" ? resolveFile(this.repos, resource) : resolveActiveFile(this.repos);
     if (!file) {
       return undefined;
     }
@@ -196,9 +206,10 @@ export class RevisionNavigator implements vscode.Disposable {
 async function pickRevision(
   history: FileHistoryEntry[],
   fileName: string,
-): Promise<{ entry: FileHistoryEntry; index: number } | undefined> {
-  const picked = await promptPick({
-    title: l10n.t("Open {0} at Revision", fileName),
+): Promise<{ entry: FileHistoryEntry; index: number; button?: string } | undefined> {
+  const graph = showInGraphButton();
+  const picked = await promptPickWithButtons({
+    title: l10n.t("File History — {0}", fileName),
     hint: l10n.t("Pick a revision to diff against your working tree."),
     choices: history.map((e, index) => ({
       id: String(index),
@@ -206,14 +217,15 @@ async function pickRevision(
       icon: "git-commit",
       detail: e.shortSha,
       description: `${e.author} · ${relativeTime(e.authorDate)}`,
+      buttons: [graph],
     })),
   });
   if (picked === undefined) {
     return undefined;
   }
-  const index = Number(picked);
+  const index = Number(picked.id);
   const entry = history[index];
-  return entry ? { entry, index } : undefined;
+  return entry ? { entry, index, button: picked.button } : undefined;
 }
 
 function baseName(rel: string): string {

@@ -1149,6 +1149,17 @@
     );
   }
 
+  // ?unborn=1 → HEAD on a branch with no commits yet (`git switch --orphan`,
+  // or an init + fetch): every listed branch is someone else's, none is
+  // current, and graph:load names no HEAD commit (crash report #97). Paired
+  // with ?graphfilter=current, a remembered scope that walks nothing.
+  if (params.get("unborn")) {
+    fixtures["refs:list"] = fixtures["refs:list"].map((r) => ({ ...r, isCurrent: false }));
+  }
+  // ?norefs=1 (with ?unborn=1) → a repository just initialised: no commit,
+  // and no branch, tag or remote at all.
+  if (params.get("norefs")) fixtures["refs:list"] = [];
+
   // ?collide=1 (see the branches above): the refs git lists beside them, under
   // the short names git gives them — the tags "main" and "release", the
   // remote-tracking origin/release, and origin/sl beside a LOCAL "origin/sl".
@@ -1195,6 +1206,8 @@
     customSeq: 0,
     /** Every editor id an `editors:open` asked for, in order. */
     opened: [],
+    /** Every working-tree file an `editors:openFile` asked for, in order. */
+    openedFiles: [],
   };
   window.__GS_EDITORS = editorsState;
   const editorsView = () => {
@@ -1312,6 +1325,8 @@
   let stashes = [
     { sha: "77aa88", ref: "stash@{0}", message: "WIP: palette streaming groups", time: S(30) },
   ];
+  let stashedChanges = [];
+  if (params.has("stashroundtrip")) stashes = [];
 
   /** Branches that were deleted, so undo can put them back where they were. */
   const deletedBranches = new Map();
@@ -1908,6 +1923,11 @@
       editorsState.opened.push(id);
       return { ok: true };
     },
+    "editors:openFile": ({ path }) => {
+      editorsState.openedFiles.push(path);
+      const fav = editorsView().editors.find((e) => e.isDefault);
+      return fav ? { ok: true, editor: fav.name } : { ok: true };
+    },
     "editors:setShown": ({ id, shown }) => {
       editorsState.hidden = editorsState.hidden.filter((h) => h !== id);
       if (!shown) editorsState.hidden.push(id);
@@ -2445,8 +2465,15 @@
     // ?stashkept=1 → the Pop git could not restore the staging of: main
     // applied it and KEPT it (applyForDoor), and says why in the note.
     "stash:pop": (req) =>
-      throughTheDoor(req, "stash", () =>
-        params.get("stashkept")
+      throughTheDoor(req, "stash", () => {
+        if (params.has("stashroundtrip")) {
+          if (!stashes.length || req !== stashes[0].sha) return { ok: false, changed: false, message: "Stash not found" };
+          changedFiles = [...stashedChanges, ...changedFiles];
+          stashes = [];
+          stashedChanges = [];
+          return { ok: true, changed: true };
+        }
+        return params.get("stashkept")
           ? {
               ok: true,
               changed: true,
@@ -2455,8 +2482,8 @@
                 "The stash's staged changes came back unstaged — git couldn't stage them again here — so it was " +
                 "applied, not popped: it stays in the list, still holding them as they were staged.",
             }
-          : { ok: true, changed: true },
-      ),
+          : { ok: true, changed: true };
+      }),
     // A pull request fetched and checked out: the number, or `{ number, stashFirst }`.
     "pr:checkout": (req) => throughTheDoor(req, "checkout", () => ({ ok: true, changed: true })),
     // A rename carries the tracking over UNCHANGED, exactly as `git branch -m`
@@ -2537,6 +2564,14 @@
     // Stash drop, and the restore that undoes it. Mutating, for the same
     // reason the discard fixtures are.
     "stash:list": () => stashes,
+    "stash:save": () => {
+      if (params.has("stashroundtrip")) {
+        stashedChanges = changedFiles;
+        changedFiles = [];
+        stashes = [{ sha: "abc123", ref: "stash@{0}", message: "Working changes", time: S(0) }];
+      }
+      return { ok: true, changed: true };
+    },
     // By sha (what the list and the stash page send), or a ref, as main
     // takes it; a stash that has left the list is the user's state.
     "stash:drop": (ref) => {
@@ -2755,7 +2790,16 @@
     "pr:detail": (n) => {
       const pr = prs.find((p) => p.number === n);
       if (!pr) return undefined;
-      return { pr, files: prFiles[n] || [], checks: n === 106 ? "pending" : "success" };
+      // As main's prCheckState: the check runs AND the legacy statuses rolled
+      // up — failure, then anything running, then success; "" for neither.
+      // The PRs with check runs here are Actions-only (no legacy statuses);
+      // #103 has no CI at all (GitHub still answers its combined status as
+      // "pending", total 0); the rest carry one passing legacy status.
+      const runs = prChecks[n] || [];
+      const failed = runs.some((r) => /^(failure|timed_out|cancelled|action_required|startup_failure)$/.test(r.conclusion || ""));
+      const running = runs.some((r) => !r.conclusion || /queued|in_progress|waiting|pending|requested/.test(r.status || ""));
+      const checks = runs.length ? (failed ? "failure" : running ? "pending" : "success") : n === 103 ? "" : "success";
+      return { pr, files: prFiles[n] || [], checks };
     },
     "pr:conversation": (n) => prConversation[n] || [],
     "pr:files": (n) => prFiles[n] || [],
@@ -2941,6 +2985,29 @@
           expected: true,
           message: `Git can't safely check out a branch whose name starts with "-": "${name}" would be read as an option. Rename it, then check it out.`,
           optionLike: { fullName: req.fullName, name, local: true },
+        };
+      }
+      // ?mergepick=1: the commit is a MERGE — a cherry-pick or revert sent
+      // without its side answers the merge's parents, as gitBridge's
+      // commitActionRefusal does, and the bridge asks which side.
+      if (
+        params.get("mergepick") &&
+        (req?.action === "cherry-pick" || req?.action === "revert") &&
+        req.mainline === undefined &&
+        !(Array.isArray(req.shas) && req.shas.length > 1)
+      ) {
+        const short = String(req.sha).slice(0, 7);
+        return {
+          ok: false,
+          changed: false,
+          expected: true,
+          message: `${short} is a merge commit, and ${req.action === "cherry-pick" ? "cherry-picking" : "reverting"} a merge needs the side.`,
+          mergeSides: {
+            parents: [
+              { sha: "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", subject: "Merge pull request #142 from feat/branch-window" },
+              { sha: "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", subject: "feat(desktop): the branch window" },
+            ],
+          },
         };
       }
       const done = () => ({ ok: true, changed: true, message: `${req?.action ?? "action"} ok` });
@@ -3173,11 +3240,18 @@
   // refs included, or the picker could never tick one back in. The walk is
   // what git does with `git log --stdin <refs>`: HEAD joins only when detached
   // (it is attached here, on main), a row no ticked ref reaches is gone, and
-  // chips follow exactly the ticked refs — the current branch's included.
-  // Without this the picker was a control with no fixture behind it: every
+  // BRANCH chips follow exactly the ticked refs — the current branch's
+  // included — while a tag on a row that is drawn keeps its chip whatever is
+  // ticked (#159; host-bridge's chipRefsUnderFilter). Without this the picker was a control with no fixture behind it: every
   // tick would have answered the same ten rows and a check could pass over a
   // dead filter.
   const graphBase = fixtures["graph:load"];
+  if (params.get("unborn")) {
+    // No commit is HEAD's, and no branch is current (see ?unborn above).
+    graphBase.head = "";
+    for (const r of graphBase.rows) r.refs = r.refs.map((c) => (c.kind === "currentHead" ? { ...c, kind: "head" } : c));
+  }
+  if (params.get("norefs")) graphBase.rows = [];
   // ?stack=1 (issue #32's multi-select scenes): three LOCAL commits on main,
   // not pushed yet, above the released tip — the history a squash or a drop of
   // several commits is for. main moves up to the newest; origin/main and the
@@ -3280,7 +3354,10 @@
   };
   /** Remembered for the session, like the app's per-repo setting — as
    *  STORED: a preset stays its symbols, and is resolved per load. */
-  let graphRefFilter = null;
+  //  ?graphfilter=current|currentUpstream|local starts the session with that
+  //  preset remembered, the way a reopened repository does.
+  const startPreset = params.get("graphfilter");
+  let graphRefFilter = startPreset && Object.hasOwn(PRESETS, startPreset) ? [...PRESETS[startPreset]] : null;
   /** The walk of the last load (resolved), which graph:reaches answers from. */
   let graphWalk = null;
   window.__GS_GRAPH_LOADS = [];
@@ -3314,7 +3391,7 @@
       .filter((r) => !walk || reached.has(r.sha))
       .map((r) => ({
         ...r,
-        refs: walk ? r.refs.filter((c) => ticked.has(chipFullName(c))) : r.refs,
+        refs: walk ? r.refs.filter((c) => c.kind === "tag" || ticked.has(chipFullName(c))) : r.refs,
       }));
     const out = { ...graphBase, rows, nextSkip: rows.length, refFilter: walk, refListSig: sig };
     if (refPreset) out.refPreset = refPreset;
@@ -3616,6 +3693,29 @@
       apply: shas.length > 1 && !shas.includes(MERGE),
       drop: shas.length > 1 && m.inLine && m.idx.length < m.line.length,
       squash: shas.length > 1 && m.contiguous,
+    };
+  };
+  // The files a selection changed, as one change (#161): a run of commits on
+  // the rewritable line is one change from the oldest one's parent to the
+  // newest; anything else is combined file by file. In path order, as git lists them.
+  dynamic["commits:files"] = (req) => {
+    const shas = (req && req.shas) || [];
+    const m = manyOf(shas);
+    const tip = shas[0];
+    const below = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    if (m.contiguous) {
+      return {
+        kind: "stack",
+        files: [
+          { path: "apps/desktop/src/renderer/graphMount.ts", oldPath: "apps/desktop/src/renderer/graphHost.ts", status: "R", additions: 3, deletions: 2, from: below, to: tip },
+          { path: "packages/webview-ui/src/graph/multiSelect.ts", status: "M", additions: 42, deletions: 9, from: below, to: tip },
+          { path: "packages/webview-ui/src/graph/selectionSummary.ts", status: "A", additions: 61, deletions: 0, from: below, to: tip },
+        ],
+      };
+    }
+    return {
+      kind: "pieces",
+      files: [{ path: "packages/webview-ui/src/graph/multiSelect.ts", status: "M", additions: 0, deletions: 0, from: below, to: tip }],
     };
   };
   dynamic["commits:plan"] = (req) => {

@@ -14,6 +14,7 @@ import type {
   RefPreset,
 } from "@gitstudio/host-bridge/graphProtocol";
 import type { CommitDetailsPayload } from "@gitstudio/host-bridge/commitDetailsProtocol";
+import type { CombinedChanges } from "@gitstudio/host-bridge/git";
 import type { WorktreeOperation } from "@gitstudio/host-bridge/worktreeRemoval";
 import type {
   ConflictShape,
@@ -392,6 +393,22 @@ export interface CommitActionRequest {
    * revert) and refuses a merge among them. Only for "cherry-pick" and "revert".
    */
   shas?: string[];
+  /**
+   * For a cherry-pick or revert of ONE merge commit: git's `-m`, the parent
+   * (counted from 1) the merge is taken against. Main answers a merge sent
+   * without it with `mergeSides`, and the renderer asks which side and sends
+   * the request again with this (bridge.ts) — as the extension asks.
+   */
+  mainline?: number;
+}
+
+/**
+ * A cherry-pick or revert of one merge commit, sent without `mainline`: the
+ * merge's parents in git's order (parent 1 first), each with its subject, so
+ * the renderer can ask which side to take it against.
+ */
+export interface MergeSides {
+  parents: Array<{ sha: string; subject: string }>;
 }
 
 /**
@@ -423,6 +440,9 @@ export interface CommitActionResult {
    * and a Stash & Retry sends the same request again with `stashFirst: root`.
    */
   inTheWay?: InTheWayInfo;
+  /** A merge commit's cherry-pick or revert needs its side first: see
+   *  MergeSides. Always with `expected` and git's way in `message`. */
+  mergeSides?: MergeSides;
   /** After a Stash & Retry: what became of the stashed changes, when it is
    *  anything but "back where they were". Said in the neutral tone. Also a
    *  stash applied without the staging git could not restore (applyForDoor). */
@@ -528,6 +548,61 @@ export interface BranchResetUndoRequest {
   now: string;
   snapshot?: string;
   current: boolean;
+}
+
+/**
+ * "Merge <source> into…" (#173): what merging `source` (a branch, a remote
+ * branch or a tag, by full name) into the local branch `target` would be —
+ * git-service's planMergeInto, with the words git-service's
+ * mergeIntoQuestion gives it, so both products say the same.
+ */
+export interface MergeIntoPlanResult {
+  ok: boolean;
+  message?: string;
+  expected?: boolean;
+  plan?: MergeIntoWire;
+}
+
+export interface MergeIntoWire {
+  /**
+   * current        — the target is checked out here: the merge-into-current door.
+   * up-to-date     — nothing to merge; `message` says so.
+   * elsewhere      — checked out in another worktree; `message` says where.
+   * fast-forward   — asked (`title`, `message`, `confirmLabel`), then branch:mergeInto.
+   * needs-checkout — asked, then the checkout door and the merge door.
+   */
+  kind: "current" | "up-to-date" | "elsewhere" | "fast-forward" | "needs-checkout";
+  source: string;
+  sourceName: string;
+  target: string;
+  targetName: string;
+  /** The target's tip now, and the commit the source names: a fast-forward
+   *  runs only against exactly these. */
+  from: string;
+  to: string;
+  /** HEAD's branch here, by full name; "" when detached. */
+  head: string;
+  title?: string;
+  message?: string;
+  confirmLabel?: string;
+}
+
+/** Fast-forward `target` to `to`, only while it is still at `from`. */
+export interface MergeIntoRequest {
+  /** The repository the plan was read in; refused in any other. */
+  root: string;
+  source: string;
+  target: string;
+  from: string;
+  to: string;
+}
+
+/** Put a fast-forward back: `fullName` to `was`, only while it is still at `now`. */
+export interface MergeIntoUndoRequest {
+  root: string;
+  fullName: string;
+  was: string;
+  now: string;
 }
 
 /** See CommitActionResult.inTheWay. */
@@ -753,6 +828,11 @@ export interface PullActionResult extends CommitActionResult {
   stopped?: PullStopInfo;
   blocked?: PullBlockInfo;
   dirty?: PullDirtyInfo;
+  /**
+   * The checked-out branch tracks nothing, so there is nothing to pull from.
+   * Refused before git ran; always `expected`. The renderer offers Publish.
+   */
+  noUpstream?: true;
 }
 
 /**
@@ -764,6 +844,12 @@ export interface PullActionResult extends CommitActionResult {
  */
 export interface PushActionResult extends CommitActionResult {
   pullFirst?: true;
+  /**
+   * The push was refused before git ran because HEAD is detached — a commit or
+   * a tag checked out, so there is no branch to push. Always `expected`; the
+   * renderer offers to create a branch here, which is the way on.
+   */
+  detached?: true;
 }
 
 /** A branch with remote-tracking context, for the Branches manager. */
@@ -929,7 +1015,8 @@ export interface PrFile {
 export interface PrDetail {
   pr: PullRequest;
   files: PrFile[];
-  /** Combined CI state: "success" | "failure" | "pending" | "error" | "". */
+  /** The head commit's check runs AND legacy statuses, rolled up (main's
+   *  prCheckState): "success" | "failure" | "pending", or "" for no checks. */
   checks: string;
 }
 export interface IssueInfo {
@@ -1699,6 +1786,8 @@ export interface EditorsView {
 }
 
 export interface AppSettingsView {
+  /** Font size in CSS pixels for code, diff, and merge editors. */
+  editorFontSize: number;
   /** Effective absolute default clone parent. */
   cloneDir: string;
   /** "~/GitStudio"-style rendering for UI copy. */
@@ -2295,6 +2384,9 @@ export interface IpcChannels {
   // ── Several commits at once from the graph (issue #32). Cherry-pick and
   //    revert of several are commit:action with `shas`.
   "commits:menu": [{ shas: string[] }, CommitsMenuWire];
+  /** The files the selected commits changed, as one change (#161): newest
+   *  first, as the graph lists them (git-service/combinedChanges.ts). */
+  "commits:files": [{ shas: string[] }, CombinedChanges];
   "commits:plan": [CommitsPlanRequest, CommitsPlanWire];
   "commits:rewrite": [CommitsRewriteRequest, DropOutcomeWire];
   "commits:undo": [CommitsUndoRequest, CommitActionResult];
@@ -2444,6 +2536,15 @@ export interface IpcChannels {
   "branch:resetToUpstream": [BranchResetRequest, BranchResetResult];
   /** Undo a reset to upstream (the tip, and any discarded changes). */
   "branch:resetUndo": [BranchResetUndoRequest, CommitActionResult];
+  /** "Merge <source> into…" (#173): plan merging a branch, remote branch or
+   *  tag into any local branch. Reads only. */
+  "branch:mergeIntoPlan": [{ source: string; target: string }, MergeIntoPlanResult];
+  /** Fast-forward a local branch that is not checked out to the source —
+   *  `update-ref` compare-and-swap, no checkout. A merge that needs a merge
+   *  commit is not this: the renderer runs the checkout and merge doors. */
+  "branch:mergeInto": [MergeIntoRequest, CommitActionResult];
+  /** Undo that fast-forward, only while the branch is where it left it. */
+  "branch:mergeIntoUndo": [MergeIntoUndoRequest, CommitActionResult];
   // ── Compare (base…head) ──
   "compare:refs": [{ base: string; head: string; mode?: CompareMode }, CompareResult | undefined];
   /**
@@ -2483,15 +2584,28 @@ export interface IpcChannels {
   "editors:refresh": [void, EditorsView];
   /** Open a folder (the current repository when `root` is absent). */
   "editors:open": [{ id: string; root?: string }, OkResult];
+  /**
+   * A file of the current repository's working tree (`path` relative to its
+   * root), in the favourite editor — or, with no editor installed, the app
+   * the OS opens that kind of file with. `editor` names what it opened in.
+   */
+  "editors:openFile": [{ path: string }, OkResult & { editor?: string }];
   "editors:setShown": [{ id: string; shown: boolean }, EditorsView];
   "editors:setDefault": [{ id: string | null }, EditorsView];
   "editors:addCustom": [{ name: string; command: string }, EditorsView];
   "editors:removeCustom": [{ id: string }, EditorsView];
+  /**
+   * Finder / Explorer / the file manager showing a file or folder of the
+   * current repository's working tree (`path` relative to its root) — a
+   * changed file's menu in the commit details (#172). A path outside the
+   * repository, or gone from it, is refused with a note.
+   */
+  "editors:revealFile": [{ path: string }, OkResult];
   /** Finder / Explorer on the folder (the current repository when absent). */
   "editors:reveal": [{ root?: string } | void, void];
   "settings:get": [void, AppSettingsView];
   /** Patch settings; `cloneDir: null` resets to the built-in default. */
-  "settings:update": [{ cloneDir?: string | null; askWhereEveryTime?: boolean }, AppSettingsView];
+  "settings:update": [{ cloneDir?: string | null; askWhereEveryTime?: boolean; editorFontSize?: number }, AppSettingsView];
   /** Native picker for the default clone folder; persists on choice. */
   "settings:pickCloneDir": [void, AppSettingsView | undefined];
   // ── Accounts (Explore profile pages) ──

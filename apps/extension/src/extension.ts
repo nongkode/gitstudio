@@ -47,11 +47,12 @@ import {
 import { GitHubApi } from "./pr/githubApi";
 import { GitHubAuth } from "./pr/githubAuth";
 import {
-  OPEN_NATIVE_DIFF_COMMAND,
+  OPEN_HISTORY_DIFF_COMMAND,
   RevisionContentProvider,
   REVISION_SCHEME,
 } from "./history/revisionContentProvider";
 import { FileTimelineProvider } from "./history/fileTimelineProvider";
+import { commitToReveal } from "./history/revealInGraph";
 import { registerTimelineProvider } from "./history/timelineApi";
 import { showLineHistory } from "./history/lineHistory";
 import { RevisionNavigator } from "./history/revisionNavigation";
@@ -60,9 +61,12 @@ import { registerGitStudioMerge } from "./merge/gitstudioMerge";
 import { GITSTUDIO_COEXISTENCE_PROMPT_KEY, GITSTUDIO_SUPPORT_COMMAND } from "./merge/mergeIds";
 import { askAndOpenSupport } from "./ui/support";
 import type { MergePeerApi } from "@gitstudio/merge-vscode/product";
-import { isOwnDiff, openWithoutRouting } from "@gitstudio/merge-vscode/ownDiffs";
+import { isOwnDiff, routableIntent } from "@gitstudio/merge-vscode/ownDiffs";
+import { openDiff } from "./merge/diffPlaces";
 import { setUpSidesTip, SIDES_WHY_URL } from "@gitstudio/merge-vscode/upgradeTip";
 import { StagedGutter } from "./changes/stagedGutter";
+import { EditorStagingActions, runSetChange, runSetSelectedLines } from "./changes/editorStagingActions";
+import { SET_CHANGE_COMMAND, SET_SELECTED_LINES_COMMAND } from "./changes/stagingActions";
 import { lineMenuTarget, type LineMenuArg } from "./changes/lineTargets";
 import { CommitViewProvider } from "./changes/commitView";
 import {
@@ -94,6 +98,9 @@ import {
 import { registerPrFeature } from "./pr/prFeature";
 import { promptConfirm, promptPick, registerDialogHost } from "./ui/dialogs";
 import * as l10n from "@vscode/l10n";
+import { Worker } from "node:worker_threads";
+import { setStagingMath } from "@gitstudio/git-service/stagingMath";
+import { WorkerStagingMath } from "./changes/workerStagingMath";
 
 // GitStudio extension entry point.
 //
@@ -193,9 +200,11 @@ export function activate(context: vscode.ExtensionContext): GitStudioApi {
     mergePeer: {
       coexistenceAnswered: () => context.globalState.get<boolean>(GITSTUDIO_COEXISTENCE_PROMPT_KEY) === true,
       walkthroughOpenedThisSession: () => walkthroughOpened,
-      // Diffs GitStudio's own views open keep VS Code's diff editor under
-      // Merge Studio's default diff viewer too.
+      // Under Merge Studio's default diff viewer too, the diffs GitStudio's
+      // views open for VS Code's diff editor stay there, and the ones they
+      // open routable (Changes, the graph, stashes) are redirected.
       ownsDiff: isOwnDiff,
+      routableDiff: routableIntent,
     },
   };
 
@@ -251,8 +260,11 @@ export function activate(context: vscode.ExtensionContext): GitStudioApi {
         commitPanel,
         { webviewOptions: { retainContextWhenHidden: true } },
       ),
-      vscode.commands.registerCommand("gitstudio.revealCommitInGraph", (sha?: string) => {
-        if (typeof sha === "string" && sha) {
+      // A sha (blame, the graph's links, a history row), or — from an editor's
+      // title bar or the palette — the commit that editor shows (issue #111).
+      vscode.commands.registerCommand("gitstudio.revealCommitInGraph", async (arg?: unknown) => {
+        const sha = await commitToReveal(repos, arg);
+        if (sha) {
           void commitPanel.reveal(sha);
         }
       }),
@@ -316,7 +328,11 @@ export function activate(context: vscode.ExtensionContext): GitStudioApi {
       vscode.commands.registerCommand("gitstudio.showCommitGraph", () => {
         void commitPanel.show();
       }),
-      vscode.commands.registerCommand(OPEN_NATIVE_DIFF_COMMAND, openWithoutRouting),
+      vscode.commands.registerCommand(
+        OPEN_HISTORY_DIFF_COMMAND,
+        (left: vscode.Uri, right: vscode.Uri, title?: string, options?: vscode.TextDocumentShowOptions) =>
+          openDiff(left, right, title, options, "history"),
+      ),
       vscode.commands.registerCommand(
         "gitstudio.openCommitInGraph",
         (sha?: string) => {
@@ -514,9 +530,27 @@ export function activate(context: vscode.ExtensionContext): GitStudioApi {
     // constructed before runStagingRefresh (what stagingRefresh runs), which
     // closes over them: declaring them after it would leave a temporal dead
     // zone that any refresh fired during activation would fall into.
+    // The staging diffs (the gutter's after every edit, a tick's, a hover
+    // link's) run on a worker thread: a file whose every line changed costs
+    // vscode-diff its whole 5 s budget, and on the extension host's thread that
+    // froze the window after each pause in typing (#145).
+    const workerMath = new WorkerStagingMath(
+      () => new Worker(vscode.Uri.joinPath(context.extensionUri, "dist", "stagingWorker.js").fsPath),
+    );
+    setStagingMath(workerMath);
+    context.subscriptions.push({
+      dispose: () => {
+        setStagingMath(undefined);
+        workerMath.dispose();
+      },
+    });
     const stagedGutter = new StagedGutter(context, repos, (uri) =>
       blame.ownsGutterStrip(uri),
     );
+    // The hover's Stage / Unstage links (#87). Where they show, blame's hover
+    // leaves out its "Uncommitted changes" note: the links already say it.
+    const editorStaging = new EditorStagingActions(stagedGutter);
+    blame.yieldUncommittedHover((document, line) => editorStaging.offersLinksAt(document, line));
     const statusCluster = new StatusCluster(repos);
 
     // What `stagingRefresh` (declared above, before the merge hook) does.
@@ -555,6 +589,15 @@ export function activate(context: vscode.ExtensionContext): GitStudioApi {
           );
           if (target) await stagedGutter.toggleAtUri(target.uri, target.line);
         },
+      ),
+      // The hover's and the CodeLens's links (editorStagingActions.ts): the
+      // change at a line, staged or unstaged by the same engine as the menu
+      // item above; and the selected lines of the editor showing a document,
+      // by the same engine as Stage / Unstage Selected Lines.
+      editorStaging,
+      vscode.commands.registerCommand(SET_CHANGE_COMMAND, (arg?: unknown) => runSetChange(stagedGutter, arg)),
+      vscode.commands.registerCommand(SET_SELECTED_LINES_COMMAND, (arg?: unknown) =>
+        runSetSelectedLines(repos, stagingRefresh, arg),
       ),
       vscode.commands.registerCommand("gitstudio.stageSelectedLines", () =>
         stageSelectedLines(repos, stagingRefresh),
@@ -787,6 +830,11 @@ export function activate(context: vscode.ExtensionContext): GitStudioApi {
         "gitstudio.branch.merge",
         (arg) =>
           branchActions.mergeBranchIntoCurrent(repos, arg, refreshBranches),
+      ),
+      // "Merge 'x' into…" (#173): into ANY local branch, not only HEAD's.
+      vscode.commands.registerCommand(
+        "gitstudio.branch.mergeInto",
+        (arg) => branchActions.mergeBranchInto(repos, arg, refreshBranches),
       ),
       vscode.commands.registerCommand(
         "gitstudio.branch.rebase",

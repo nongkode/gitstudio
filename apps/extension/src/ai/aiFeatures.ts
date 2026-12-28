@@ -14,7 +14,8 @@ import { notice } from "../ui/notify";
 import { AnthropicProvider } from "./anthropicProvider";
 import { VsCodeLmProvider, type LmModelInfo } from "./vscodeLmProvider";
 import { CliProvider, CLI_SPECS } from "./cliProvider";
-import { OpenAiProvider, type OpenAiConfig } from "./openAiProvider";
+import { OpenAiProvider, withProviderDefaults, type OpenAiConfig } from "./openAiProvider";
+import { setContext } from "../util/setContext";
 
 // The AI features — the optional, bring-your-own-key AI layer (M10).
 //
@@ -34,6 +35,12 @@ interface LmChangeEvents {
 /** What every AI provider must implement. */
 export interface AiProvider {
   readonly id: string;
+  /**
+   * The stop reason of the last answer complete() got back, when the wire
+   * reports one ("length" / "max_tokens" = it stopped at the cap). Lets the
+   * connection test tell "answered, but spent the cap thinking" from "no answer".
+   */
+  readonly lastStop?: string;
   isAvailable(): Promise<boolean> | boolean;
   complete(req: CompleteRequest): Promise<string | null>;
   /** Optional streaming variant (explain/summaries prefer it). */
@@ -220,11 +227,7 @@ export class AiFeatures implements vscode.Disposable {
   /** Compute and publish `gitstudio.ai.enabled` so menus/buttons show/hide. */
   async refreshEnabled(): Promise<void> {
     const enabled = await this.isEnabled();
-    await vscode.commands.executeCommand(
-      "setContext",
-      "gitstudio.ai.enabled",
-      enabled,
-    );
+    await setContext("gitstudio.ai.enabled", enabled);
     // Notify listeners (the commit composer) so the ✨/plug buttons update the
     // instant a model is connected or disconnected — not on the next git event.
     this.lastProbedAt = Date.now();
@@ -283,14 +286,16 @@ export class AiFeatures implements vscode.Disposable {
   /** Read the OpenAI-compatible base URL + per-tier model IDs from settings. */
   private openAiConfig(): OpenAiConfig {
     const cfg = this.config();
-    return {
+    // No model of your own: the defaults of the provider the base URL points
+    // at (see withProviderDefaults).
+    return withProviderDefaults({
       baseUrl: cfg.get<string>("openai.baseUrl", "https://api.openai.com/v1"),
       models: {
         fast: cfg.get<string>("openai.modelFast", ""),
         mid: cfg.get<string>("openai.modelMid", ""),
         deep: cfg.get<string>("openai.modelDeep", ""),
       },
-    };
+    });
   }
 
   /** The remembered vscode.lm model id (from the model picker), if any. */
@@ -659,10 +664,14 @@ export class AiFeatures implements vscode.Disposable {
       const r = await provider.complete({
         prompt: "Reply with the single word: ok",
         model: "fast",
-        maxTokens: 8,
+        // Room for a reasoning model to think first: 8 tokens went entirely on
+        // hidden reasoning and a working connection read as broken.
+        maxTokens: 256,
         signal: controller.signal,
       });
-      if (r && r.trim().length > 0) {
+      // A reply that stopped at the cap is still the endpoint, key and model
+      // all answering — what this test asks.
+      if ((r && r.trim().length > 0) || provider.lastStop === "length" || provider.lastStop === "max_tokens") {
         return { ok: true, message: l10n.t("Success — the model replied. You're all set.") };
       }
       if (controller.signal.aborted) {

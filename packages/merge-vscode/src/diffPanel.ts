@@ -85,6 +85,9 @@ export class DiffPanel {
       { retainContextWhenHidden: true },
     );
     const created = new DiffPanel(host, panel, state);
+    // Created to take focus, the panel cannot hold it while its page loads:
+    // it takes it again once the page says it is ready.
+    created.focusWhenReady = showOptions?.preserveFocus === false;
     await created.init();
     return created;
   }
@@ -99,6 +102,7 @@ export class DiffPanel {
    * before its debounced text): no longer a stand-in for a preview tab.
    */
   private edited = false;
+  private focusWhenReady = false;
 
   private constructor(
     private readonly host: MergeHostCore,
@@ -125,6 +129,10 @@ export class DiffPanel {
         const message = raw as WebviewMessage | undefined;
         switch (message?.type) {
           case "ready":
+            if (this.focusWhenReady) {
+              this.focusWhenReady = false;
+              this.panel.reveal(this.panel.viewColumn, false);
+            }
             void this.sendInit();
             break;
           case "diffEdited":
@@ -231,6 +239,7 @@ export class DiffPanel {
       ? await readUriText(vscode.Uri.parse(this.state.rightUri))
       : (this.state.rightText ?? "");
     return {
+      ...this.diffDefaults(),
       fileName: this.state.fileName,
       leftLabel: this.state.leftLabel,
       rightLabel: this.state.rightLabel,
@@ -238,6 +247,19 @@ export class DiffPanel {
       rightText,
       rightEditable: this.state.rightEditable && this.state.rightUri !== undefined,
     };
+  }
+
+  private diffDefaults(): Pick<DiffInitPayload, "renderOptions"> {
+    // Keep other hosts (Merge Studio and desktop) on their existing defaults.
+    if (this.host.product.settingsSection !== "gitstudio.merge") return {};
+    const config = vscode.workspace.getConfiguration("gitstudio.diff",
+      this.state.rightUri ? vscode.Uri.parse(this.state.rightUri) : undefined);
+    const whitespace = config.get<string>("whitespace", "none");
+    const highlight = config.get<string>("highlight", "words");
+    return { renderOptions: {
+      whitespace: whitespace === "all" || whitespace === "trailing" ? whitespace : "none",
+      showInner: highlight !== "lines",
+    } };
   }
 
   private async resolveLeftText(): Promise<string> {

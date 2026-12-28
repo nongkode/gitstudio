@@ -34,10 +34,32 @@ test("being offline is a condition, not a crash", () => {
   assert.ok(e instanceof Error, "must stay an Error for existing catch sites");
 });
 
-test("networkError keeps a caller's own wording", () => {
-  const e = networkError("Couldn't download from GitHub's storage. Check your network connection.");
-  assert.equal(isExpectedError(e), true);
-  assert.match(e.message, /GitHub's storage/);
+test("networkError says why and which request, for the API and for storage (#133)", () => {
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    const api = networkError(new Error("net::ERR_PROXY_CONNECTION_FAILED"), "https://github.com/login/device/code");
+    assert.equal(isExpectedError(api), true);
+    assert.equal(
+      api.message,
+      "Couldn't reach GitHub (ERR_PROXY_CONNECTION_FAILED) — github.com/login/device/code. Check your network or proxy settings.",
+    );
+    const blob = networkError(
+      new TypeError("fetch failed", { cause: { code: "ECONNRESET" } }),
+      "https://productionresultssa0.blob.core.windows.net/logs/1.txt?sig=SECRET",
+      "storage",
+    );
+    assert.equal(isExpectedError(blob), true);
+    assert.equal(
+      blob.message,
+      "Couldn't download from GitHub's storage (ECONNRESET) — productionresultssa0.blob.core.windows.net/logs/1.txt. Check your network or proxy settings.",
+    );
+    assert.doesNotMatch(blob.message, /SECRET/, "a signed URL's query never reaches the message");
+    // A failure with no code at all still says something rather than nothing.
+    assert.match(networkError(new TypeError("fetch failed"), "https://api.github.com/user").message, /\(TypeError\) — api\.github\.com\/user/);
+  } finally {
+    console.warn = warn;
+  }
 });
 
 test("an expired or revoked token is not reported", async () => {
@@ -72,6 +94,81 @@ test("a malformed request IS reported — that one is ours", async () => {
   for (const status of [400, 422]) {
     const e = await githubHttpError(json(status, { message: "Validation Failed" }));
     assert.equal(isExpectedError(e), false, `HTTP ${status} is a bug we want to hear about`);
+  }
+});
+
+// ── "Pr create" / "Pr review": a 422's reason lives in errors[] ──────────────
+
+test("a 422 says GitHub's reasons, not just \"Validation Failed\"", async () => {
+  // The user read "Validation Failed" and the reporter filed it, because the
+  // sentence that says WHY was in errors[] and nobody read it.
+  const exists = await githubHttpError(
+    json(422, {
+      message: "Validation Failed",
+      errors: [{ resource: "PullRequest", code: "custom", message: "A pull request already exists for acme:feature." }],
+    }),
+  );
+  assert.equal(exists.message, "A pull request already exists for acme:feature.");
+
+  // Reviews send bare strings, under "Unprocessable Entity".
+  const line = await githubHttpError(
+    json(422, { message: "Unprocessable Entity", errors: ["Pull request review thread line must be part of the diff"] }),
+  );
+  assert.equal(line.message, "Pull request review thread line must be part of the diff");
+
+  // A field-only reason still says which field, and a specific top-level
+  // message is kept in front of its reasons.
+  const field = await githubHttpError(
+    json(422, { message: "Invalid request", errors: [{ resource: "Label", field: "color", code: "invalid" }] }),
+  );
+  assert.equal(field.message, "Invalid request: Label color invalid");
+
+  // The head branch GitHub does not have says what to do about it.
+  const head = await githubHttpError(
+    json(422, { message: "Validation Failed", errors: [{ resource: "PullRequest", field: "head", code: "invalid" }] }),
+  );
+  assert.match(head.message, /Push it/);
+});
+
+test("a 422 about the repository as it stands is a state, not a crash", async () => {
+  const states: unknown[] = [
+    { message: "Validation Failed", errors: [{ resource: "PullRequest", code: "custom", message: "A pull request already exists for acme:feature." }] },
+    { message: "Validation Failed", errors: [{ resource: "PullRequest", code: "custom", message: "No commits between main and feature" }] },
+    { message: "Validation Failed", errors: [{ resource: "PullRequest", field: "head", code: "invalid" }] },
+    { message: "Validation Failed", errors: [{ resource: "PullRequest", field: "base", code: "invalid" }] },
+    { message: "Validation Failed", errors: [{ resource: "Label", field: "name", code: "already_exists" }] },
+    { message: "Unprocessable Entity", errors: ["Review Can not approve your own pull request"] },
+    { message: "Unprocessable Entity", errors: ["Review Can not request changes on your own pull request"] },
+    { message: "Unprocessable Entity", errors: ["User can only have one pending review per pull request"] },
+    { message: "There are no new commits on the base branch." },
+  ];
+  for (const body of states) {
+    const e = await githubHttpError(json(422, body));
+    assert.equal(isExpectedError(e), true, `must not be reported: ${e.message}`);
+  }
+});
+
+test("a 422 that says we sent it wrong keeps reporting", async () => {
+  const ours: unknown[] = [
+    // No reason at all: the payload's fault by default.
+    { message: "Validation Failed" },
+    { message: "Unprocessable Entity", errors: [] },
+    { message: "Validation Failed", errors: [{ resource: "PullRequest", field: "title", code: "missing_field" }] },
+    { message: "Invalid request", errors: [{ resource: "Label", field: "color", code: "invalid" }] },
+    { message: "Unprocessable Entity", errors: ["Pull request review thread line must be part of the diff"] },
+    { message: "Unprocessable Entity", errors: ["Line could not be resolved"] },
+    // One state does not launder a defect riding the same answer.
+    {
+      message: "Validation Failed",
+      errors: [
+        { resource: "PullRequest", code: "custom", message: "No commits between main and feature" },
+        { resource: "PullRequest", field: "title", code: "missing_field" },
+      ],
+    },
+  ];
+  for (const body of ours) {
+    const e = await githubHttpError(json(422, body));
+    assert.equal(isExpectedError(e), false, `must still report: ${e.message}`);
   }
 });
 

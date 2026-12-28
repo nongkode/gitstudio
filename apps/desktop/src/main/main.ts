@@ -29,10 +29,11 @@ import { Language } from "./language";
 import { DockAppearance } from "./dockAppearance";
 import { redactCredentials } from "@gitstudio/host-bridge/scrub";
 import { RepoStore, repoScope } from "./repoStore";
-import { cannotOpenNotice, droppedTabsNotice, gitMissingNotice, tabsFullNotice, missingFolderError, missingFolderResult, spawnDeniedError, spawnDeniedResult } from "./repoNotice";
+import { cannotOpenNotice, droppedTabsNotice, gitMissingError, gitMissingNotice, gitMissingResult, tabsFullNotice, missingFolderError, missingFolderResult, spawnDeniedError, spawnDeniedResult } from "./repoNotice";
 import { gitAvailability } from "./gitCheck";
 import { menuDelivery, type MenuCommand } from "./menuDelivery";
 import { supportMenuItems } from "./supportMenu";
+import { openExternalSafely as openExternalChecked } from "./externalLinks";
 import { GitBridge } from "./gitBridge";
 import { GitHubBridge } from "./githubBridge";
 import { RebaseBridge } from "./rebaseBridge";
@@ -45,6 +46,7 @@ import {
   visibleRepoFolders,
   realOrResolve,
   localStatuses,
+  forgetLocalStatus,
   tabStatuses,
   wasLastScanTruncated,
   LocalRepoScanner,
@@ -54,7 +56,7 @@ import {
 import { claimRepos, countFolder, isUnder, relativePath } from "../shared/repoGrouping";
 import { openGitHubRepo, managedReposDir } from "./ghRepoOpen";
 import { initAutoUpdate } from "./autoUpdate";
-import { editorsView, openEditor, revealRoot, withIcons } from "./editors";
+import { editorsView, openEditor, revealRoot, revealWorkingFile, withIcons, workingTreePath } from "./editors";
 import type { UpdateManager } from "./autoUpdate";
 import { ErrorReporter } from "./errorReporter";
 import { isExpectedError, reportableResultMessage } from "./expectedError";
@@ -239,21 +241,24 @@ function menuCommand(msg: MenuCommand): void {
 }
 
 /**
- * Only ever hand http(s)/mailto URLs to the OS. The renderer routes every
- * `window.open` through here, and many of those URLs come straight from the
- * GitHub API (PR/check `details_url`, release asset `download_url`, …) — i.e.
- * attacker-influenced. `shell.openExternal` will otherwise happily launch
- * `file://`, `smb://`, and registered custom-protocol handlers.
+ * Hand a link to the OS: only http(s)/mailto (see externalLinks.ts), and a
+ * link the OS can't open (a mailto: with no mail app) is said, with the
+ * address to copy, instead of failing silently.
  */
 function openExternalSafely(rawUrl: string): void {
-  try {
-    const u = new URL(rawUrl);
-    if (u.protocol === "http:" || u.protocol === "https:" || u.protocol === "mailto:") {
-      void shell.openExternal(rawUrl);
-    }
-  } catch {
-    // Not a parseable URL — ignore.
-  }
+  void openExternalChecked(rawUrl, (url) => shell.openExternal(url), (what) => {
+    const message =
+      what.kind === "mail"
+        ? l10n.t("No email app on this computer opens mail links.")
+        : l10n.t("Couldn't open this link in your browser.");
+    // A mailto: with no address in it shows (and copies) the link itself.
+    const copy = what.kind === "mail" && what.target !== what.url ? l10n.t("Copy Address") : l10n.t("Copy Link");
+    const options = { type: "info" as const, message, detail: what.target, buttons: [copy, l10n.t("OK")], defaultId: 0, cancelId: 1, noLink: true };
+    const shown = mainWindow && !mainWindow.isDestroyed() ? dialog.showMessageBox(mainWindow, options) : dialog.showMessageBox(options);
+    void shown.then((r) => {
+      if (r.response === 0) clipboard.writeText(what.target);
+    }, () => undefined);
+  });
 }
 
 /**
@@ -682,6 +687,7 @@ function actionLabel(channel: string): string {
     "commit:drop": "Drop commit",
     "commit:undoDrop": "Undo drop",
     "commits:menu": "Check selected commits",
+    "commits:files": "Selected commits' files",
     "commits:plan": "Check selected commits",
     "commits:rewrite": "Rewrite selected commits",
     "commits:undo": "Undo on selected commits",
@@ -713,6 +719,9 @@ function actionLabel(channel: string): string {
     "branch:resetPlan": "Check a reset to upstream",
     "branch:resetToUpstream": "Reset branch to upstream",
     "branch:resetUndo": "Undo reset to upstream",
+    "branch:mergeIntoPlan": "Check a merge into a branch",
+    "branch:mergeInto": "Merge into a branch",
+    "branch:mergeIntoUndo": "Undo merge into a branch",
     "tag:create": "Create tag",
     "tag:delete": "Delete tag",
     "tag:push": "Push tag",
@@ -765,9 +774,13 @@ function handle<C extends IpcChannel>(
         // A repository whose folder is gone fails at spawn with Node's
         // "spawn git ENOENT" — git-is-not-installed words (row 14).
         // …and one this account may not enter, or a git it may not run
-        // ("spawn git EACCES"): said as what it is, not filed.
+        // ("spawn git EACCES"): said as what it is, not filed. With the
+        // folder there, "spawn git ENOENT" is git itself not there (#90).
         result =
-          missingFolderResult(result, repos.scopedRoot()) ?? spawnDeniedResult(result, repos.scopedRoot()) ?? result;
+          missingFolderResult(result, repos.scopedRoot()) ??
+          spawnDeniedResult(result, repos.scopedRoot()) ??
+          gitMissingResult(result, repos.scopedRoot()) ??
+          result;
         // A handled failure carrying a message (e.g. a non-zero git command) is
         // the desktop analog of the extension's showGitError — report it too.
         //
@@ -790,7 +803,10 @@ function handle<C extends IpcChannel>(
         // Unless it is an answer rather than a fault: "you have not connected
         // GitHub" is a state the user is allowed to be in, and filing it as a
         // crash produced reports for people who had simply not signed in.
-        const gone = missingFolderError(err, repos.scopedRoot()) ?? spawnDeniedError(err, repos.scopedRoot());
+        const gone =
+          missingFolderError(err, repos.scopedRoot()) ??
+          spawnDeniedError(err, repos.scopedRoot()) ??
+          gitMissingError(err, repos.scopedRoot());
         if (gone) throw gone;
         if (!isExpectedError(err)) {
           ErrorReporter.current?.captureError(`ipc:${channel}`, err);
@@ -1036,6 +1052,7 @@ function registerIpc(): void {
   // Several commits at once (issue #32): Drop N and Squash N through the same
   // runner; Cherry-pick and Revert N are commit:action with `shas`.
   handle("commits:menu", (req) => rebase.commitsMenu(req));
+  handle("commits:files", (req) => bridge.commitsFiles(req));
   handle("commits:plan", (req) => rebase.commitsPlan(req));
   handle("commits:rewrite", (req) => rebase.commitsRewrite(req));
   handle("commits:undo", (req) => rebase.commitsUndo(req));
@@ -1096,6 +1113,9 @@ function registerIpc(): void {
   handle("branch:resetPlan", (req) => bridge.branchResetPlan(req));
   handle("branch:resetToUpstream", (req) => bridge.branchResetToUpstream(req));
   handle("branch:resetUndo", (req) => bridge.branchResetUndo(req));
+  handle("branch:mergeIntoPlan", (req) => bridge.branchMergeIntoPlan(req));
+  handle("branch:mergeInto", (req) => bridge.branchMergeInto(req));
+  handle("branch:mergeIntoUndo", (req) => bridge.branchMergeIntoUndo(req));
 
   // Compare (base…head).
   handle("compare:refs", (req) => bridge.compareRefs(req));
@@ -1180,6 +1200,33 @@ function registerIpc(): void {
     if (!target) return { ok: false, expected: true, message: l10n.t("Open a repository first.") };
     return openEditor(id, target, appSettings.editorPrefs());
   });
+  handle("editors:openFile", async ({ path: rel }) => {
+    const root = repos.current()?.root;
+    if (!root) return { ok: false, expected: true, message: l10n.t("Open a repository first.") };
+    // The path comes from the renderer: never let `..` walk out of the repository.
+    const file = workingTreePath(root, rel);
+    if (!file) {
+      return { ok: false, expected: true, message: l10n.t("{0} is not in the working tree any more.", String(rel)) };
+    }
+    // A file the commit touched can be gone since (deleted or renamed later):
+    // said in words, not as the editor's own "no such file".
+    const there = await stat(file).then((s) => s.isFile(), () => false);
+    if (!there) return { ok: false, expected: true, message: l10n.t("{0} is not in the working tree any more.", rel) };
+    const prefs = appSettings.editorPrefs();
+    const view = editorsView(prefs);
+    const editor = view.editors.find((e) => e.id === view.defaultId);
+    if (!editor) {
+      // No editor found: the system's own app for the file. A file type no
+      // app is registered for is the machine's setup, not a failure of ours
+      // (the same family as report #108's "Application not found").
+      const failed = await shell.openPath(file);
+      return failed
+        ? { ok: false, expected: true, message: l10n.t("No app on this computer opens {0}. Choose an editor in Settings ▸ Editors.", basename(file)) }
+        : { ok: true };
+    }
+    const r = await openEditor(editor.id, file, prefs);
+    return r.ok ? { ok: true, editor: editor.name } : r;
+  });
   handle("editors:setShown", async ({ id, shown }) => {
     await appSettings.setEditorShown(id, shown);
     return editorsNow();
@@ -1197,6 +1244,8 @@ function registerIpc(): void {
     await appSettings.removeCustomEditor(id);
     return editorsNow();
   });
+  // A changed file's or folder's "Reveal in Finder" (#172), checked as openFile is.
+  handle("editors:revealFile", async ({ path: rel }) => revealWorkingFile(repos.current()?.root, rel));
   handle("editors:reveal", async (req) => {
     const target = (req && req.root) || repos.current()?.root;
     if (target) revealRoot(target);
@@ -1616,6 +1665,8 @@ async function boot(): Promise<void> {
       const w = new RepoWatcher(root, (info) => {
         // What the conflicts dashboard read is stale the moment git moves.
         bridge.invalidateConflictState();
+        // …and so is its cached status: the tab's change count, Home's card.
+        forgetLocalStatus(root);
         // Say WHICH repository: an event that lands after a switch is about
         // the tab you left, and must not refresh the one in front.
         send("repo:filesChanged", { ...info, root });

@@ -13,9 +13,10 @@ import "../commit-details";
 import { applyGraphInitRefs } from "./graphInit";
 import { setGravatarEnabled } from "./avatar";
 import type { CommitGraph, GraphAction } from "./commit-graph";
-import type { CommitDetails, RefMenuRequest, SelectionActionRequest } from "../commit-details";
+import type { CommitDetails, RefMenuRequest, SelectionActionRequest, SelectionFileRequest } from "../commit-details";
 import { summaryCommits } from "./selectionSummary";
 import { saveFilesLayout } from "../filesTree";
+import type { FileActionRequest } from "@gitstudio/host-bridge/commitDetailsProtocol";
 import type {
   GraphFilesLayout,
   GraphHostMessage,
@@ -95,10 +96,10 @@ function start(root: HTMLElement): void {
       case "selection":
         // Several commits (issue #32): the dock says so and offers what can
         // be done to all of them. The rows name them now; the host answers
-        // which actions apply (commitsSummary). None selected: the dock's
-        // empty state.
+        // which actions apply (commitsSummary), and the files they changed
+        // (commitsFiles, #161). None selected: the dock's empty state.
         if (action.shas.length > 1) {
-          details.selection = { commits: summaryCommits(graph, action.shas) };
+          details.selection = { commits: summaryCommits(graph, action.shas), files: "loading" };
           openDetails();
         } else {
           details.selection = null;
@@ -187,15 +188,60 @@ function start(root: HTMLElement): void {
           fullName: action.fullName,
         });
         break;
+      case "mergeRef":
+        vscode.postMessage({
+          type: "mergeRef",
+          sha: action.sha,
+          name: action.name,
+          kind: action.kind,
+          fullName: action.fullName,
+        });
+        break;
+      case "mergeRefInto":
+        vscode.postMessage({
+          type: "mergeRefInto",
+          sha: action.sha,
+          name: action.name,
+          kind: action.kind,
+          fullName: action.fullName,
+        });
+        break;
     }
   };
 
   // ── Details panel events → host ───────────────────────────────────────────
+  details.openWorkspaceFile = true;
+  details.addEventListener("gs-workspace-file-open", (e) => {
+    const d = (e as CustomEvent).detail as { path: string };
+    vscode.postMessage({ type: "openWorkspaceFile", path: d.path });
+  });
+  // A changed file's or folder's context menu (#172): what this host does
+  // with one (graphPanel.ts, fileAction) — everything but Open Changes and
+  // Expand / Collapse All Folders, which the pane does itself.
+  details.fileActions = ["openFile", "reveal", "revealInOS", "copyPath", "copyRelativePath", "history"];
+  details.addEventListener("gs-file-action", (e) => {
+    const d = (e as CustomEvent<FileActionRequest>).detail;
+    vscode.postMessage({ type: "fileAction", action: d.action, path: d.path, dir: d.dir });
+  });
   details.addEventListener("gs-file-open", (e) => {
-    const d = (e as CustomEvent).detail as { path: string; oldPath?: string; status?: string; wip?: boolean };
+    const d = (e as CustomEvent).detail as {
+      path: string;
+      oldPath?: string;
+      status?: string;
+      wip?: boolean;
+      preserveFocus?: boolean;
+    };
     const sha = details.details?.sha ?? "";
     // oldPath too: a renamed file's parent side is read under its old name.
-    vscode.postMessage({ type: "openFile", sha, path: d.path, oldPath: d.oldPath, status: d.status, wip: d.wip });
+    vscode.postMessage({
+      type: "openFile",
+      sha,
+      path: d.path,
+      oldPath: d.oldPath,
+      status: d.status,
+      wip: d.wip,
+      ...(d.preserveFocus ? { preserveFocus: true } : {}),
+    });
   });
   details.addEventListener("gs-action", (e) => {
     const d = (e as CustomEvent).detail as { id: string; sha: string };
@@ -218,6 +264,11 @@ function start(root: HTMLElement): void {
     const d = (e as CustomEvent<SelectionActionRequest>).detail;
     if (d.shas.length < 2) return;
     vscode.postMessage({ type: "commitMenuAction", sha: d.shas[0], shas: d.shas, id: d.id });
+  });
+  // A file of the summary's combined change (#161): its diff across them.
+  details.addEventListener("gs-selection-file-open", (e) => {
+    const d = (e as CustomEvent<SelectionFileRequest>).detail;
+    vscode.postMessage({ type: "openCombinedFile", ...d });
   });
   // Clicking a parent sha jumps to that commit. This was emitted by the details
   // pane but only ever handled by the DESKTOP app — in the extension the click
@@ -319,6 +370,7 @@ function handle(
 ): void {
   switch (message?.type) {
     case "graphInit": {
+      if (message.fileActions) details.fileActions = [...message.fileActions];
       graph.head = message.head;
       graph.rows = message.rows;
       graph.totalColumns = message.totalColumns;
@@ -390,6 +442,11 @@ function handle(
       saveFilesLayout(message.layout);
       break;
     }
+    case "activeFile": {
+      // Which file's diff is open (#158): the host follows its tabs.
+      details.setActiveFile(message.sha, message.path);
+      break;
+    }
     case "avatarPrefs": {
       // `gitstudio.avatars.gravatar`. The graph, its author card and the
       // details header all ask gravatarUrl(), and each repaints on a change.
@@ -413,6 +470,15 @@ function handle(
       const on = details.selection?.commits.map((c) => c.sha) ?? [];
       if (on.length === message.shas.length && on.every((sha, i) => sha === message.shas[i])) {
         details.selection = { ...details.selection!, actions: message.items };
+      }
+      break;
+    }
+    case "commitsFiles": {
+      // The files they changed (#161) — for the selection on screen only, as
+      // commitsSummary is.
+      const on = details.selection?.commits.map((c) => c.sha) ?? [];
+      if (on.length === message.shas.length && on.every((sha, i) => sha === message.shas[i])) {
+        details.selection = { ...details.selection!, files: message.files ?? "failed" };
       }
       break;
     }

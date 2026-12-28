@@ -306,6 +306,50 @@ const AMBIGUOUS_SCRIPT = `
   await settle();
   expect(lastAction().fullName === "refs/tags/release" && lastAction().kind === "tag",
     "Checkout on the tag chip posts the tag's (" + JSON.stringify(lastAction()) + ")");
+  // Merge into the current branch (issue #141): by the real full name too —
+  // the bare "release" would merge the TAG beside a branch of that name.
+  chipOf("heads/release").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, composed: true, cancelable: true, clientX: 200, clientY: 120 }));
+  await settle();
+  const mergeItem = $(CHIP_MENU + " [data-chip-action=merge]");
+  expect(!!mergeItem && /Merge 'release' into main/.test(mergeItem.textContent), "the branch chip offers Merge 'release' into main (" + (mergeItem && mergeItem.textContent.trim()) + ")");
+  mergeItem && mergeItem.click();
+  await settle();
+  expect(lastAction().type === "mergeRef" && lastAction().fullName === "refs/heads/release" && lastAction().kind === "head",
+    "Merge on the branch chip posts the branch's real full name (" + JSON.stringify(lastAction()) + ")");
+  expect(!$(CHIP_MENU), "…and closes the menu");
+  chipOf("tags/release").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, composed: true, cancelable: true, clientX: 200, clientY: 120 }));
+  await settle();
+  $(CHIP_MENU + " [data-chip-action=merge]").click();
+  await settle();
+  expect(lastAction().type === "mergeRef" && lastAction().fullName === "refs/tags/release" && lastAction().kind === "tag",
+    "a tag merges too, by its full name (" + JSON.stringify(lastAction()) + ")");
+  // The branch HEAD is on has nothing to merge into itself.
+  chipOf("main").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, composed: true, cancelable: true, clientX: 200, clientY: 120 }));
+  await settle();
+  expect(!!$(CHIP_MENU) && !$(CHIP_MENU + " [data-chip-action=merge]"), "the current branch's chip offers no merge");
+  // Merge into… (issue #173): every chip offers it — the current branch's
+  // too, since there it is what is merged — by the real full name.
+  const intoCur = $(CHIP_MENU + " [data-chip-action=mergeInto]");
+  expect(!!intoCur && /^Merge 'main' into…$/.test(intoCur.textContent.trim()), "the current branch's chip offers Merge 'main' into… (" + (intoCur && intoCur.textContent.trim()) + ")");
+  intoCur && intoCur.click();
+  await settle();
+  expect(lastAction().type === "mergeRefInto" && lastAction().fullName === "refs/heads/main" && lastAction().kind === "currentHead",
+    "Merge into… on the current branch's chip posts its full name (" + JSON.stringify(lastAction()) + ")");
+  expect(!$(CHIP_MENU), "…and closes the menu");
+  chipOf("heads/release").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, composed: true, cancelable: true, clientX: 200, clientY: 120 }));
+  await settle();
+  const intoBranch = $(CHIP_MENU + " [data-chip-action=mergeInto]");
+  expect(!!intoBranch && /^Merge 'release' into…$/.test(intoBranch.textContent.trim()), "the branch chip offers Merge 'release' into… (" + (intoBranch && intoBranch.textContent.trim()) + ")");
+  intoBranch && intoBranch.click();
+  await settle();
+  expect(lastAction().type === "mergeRefInto" && lastAction().fullName === "refs/heads/release" && lastAction().kind === "head",
+    "Merge into… on the branch chip posts the branch's real full name, never the tag's (" + JSON.stringify(lastAction()) + ")");
+  chipOf("tags/release").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, composed: true, cancelable: true, clientX: 200, clientY: 120 }));
+  await settle();
+  $(CHIP_MENU + " [data-chip-action=mergeInto]").click();
+  await settle();
+  expect(lastAction().type === "mergeRefInto" && lastAction().fullName === "refs/tags/release" && lastAction().kind === "tag",
+    "a tag merges into a branch too, by its full name (" + JSON.stringify(lastAction()) + ")");
 `;
 
 test("the graph's chip shortcut resolves an ambiguous short name through the ref list", { skip: !CHROME && "no Chrome on this machine" }, async () => {
@@ -460,44 +504,67 @@ for (const width of [320, 360, 420, 600, 680, 720]) {
   });
 }
 
-/**
- * A host may overlay the bottom of the pane — the desktop's terminal dock is
- * an overlay footer that shrinks nothing above it — and says so with
- * `--dock-reserve`, which inherits into this shadow root. The picker measures
- * the room it really has: the shell ends above the reserve, the list gives
- * its height up first (down to its floor), and the tail is still reachable by
- * scrolling the shell. Without the reserve the shell ran the whole pane.
- */
 const DOCK_SCRIPT = `
+  const root = document.getElementById("root");
+  root.style.height = "350px";
+  // Even if a host still publishes its dock height, the graph already shrank.
+  root.style.setProperty("--dock-reserve", "350px");
+  // The desktop opts its graph menus into ending at the graph (app.css).
+  root.style.setProperty("--gs-menu-floor", "graph");
+  await settle();
   const host = el.getBoundingClientRect();
-  document.getElementById("root").style.setProperty("--dock-reserve", "300px");
   $(TRIGGER).click();
   await settle();
   const pop = $(POP);
   const pr = pop.getBoundingClientRect();
-  const limit = host.bottom - 300;
+  const limit = host.bottom;
   notes.bottom = Math.round(pr.bottom); notes.limit = Math.round(limit); notes.hostBottom = Math.round(host.bottom);
-  expect(pr.bottom <= limit, "the shell ends above the dock's reserve (" + Math.round(pr.bottom) + " of " + Math.round(limit) + ")");
+  expect(pr.bottom <= limit, "the shell fits the graph (" + Math.round(pr.bottom) + " of " + Math.round(limit) + ")");
   const list = $(".gh-pop-list");
   expect(list.getBoundingClientRect().height >= 56, "the list keeps its floor");
   expect(list.scrollHeight > list.clientHeight, "…and scrolls for the rest");
   pop.scrollTop = pop.scrollHeight;
   await settle();
   const hint = $(".gh-branches-pop .gh-pop-hint").getBoundingClientRect();
-  expect(hint.bottom <= limit, "scrolled to its tail, the hint is above the reserve too (" + Math.round(hint.bottom) + ")");
-  // Without a reserve the same pane's shell reaches further down.
-  document.getElementById("root").style.removeProperty("--dock-reserve");
+  expect(hint.bottom <= limit, "scrolled to its tail, the hint fits too (" + Math.round(hint.bottom) + ")");
+  expect(pr.bottom > limit - 40, "the picker uses the available graph height");
   document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true }));
   await settle();
-  $(TRIGGER).click();
+  el.showCommitMenu(sha(1), 300, 250, "commit 1", Array.from({ length: 20 }, (_, i) => ({
+    id: "item" + i, label: "Item " + i, icon: "git-commit",
+  })));
   await settle();
-  const free = $(POP).getBoundingClientRect();
-  expect(free.bottom > limit && free.bottom <= host.bottom, "with no reserve the shell uses the pane (" + Math.round(free.bottom) + ")");
+  const menu = $(".gh-commit-menu").getBoundingClientRect();
+  expect(menu.height > 250 && menu.bottom <= limit, "the fixed menu uses the graph height and clears the dock");
 `;
 
-test("the graph's picker clears a host's dock reserve", { skip: !CHROME && "no Chrome on this machine" }, async () => {
-  const css = `#root{height:560px;width:1100px;display:flex;flex-direction:column} gitstudio-graph{flex:1;min-height:0}`;
-  const v = await runInChrome(CHROME!, GRAPH, MOUNT_GRAPH + DOCK_SCRIPT, { css, width: 1100, height: 600 });
+test("graph popups use the resized graph above a tall dock", { skip: !CHROME && "no Chrome on this machine" }, async () => {
+  const v = await runInChrome(CHROME!, GRAPH, MOUNT_GRAPH + DOCK_SCRIPT, { css: CSS_GRAPH, width: 1100, height: 700 });
+  assert.deepEqual(v.fails, [], v.fails.join("\n"));
+});
+
+/**
+ * The extension's shape: no `--gs-menu-floor`, and the commit details docked
+ * under a short graph. The commit menu may cover that pane, as it always
+ * could — capping it at the graph's bottom squeezed it into the graph's share.
+ */
+const NO_FLOOR_SCRIPT = `
+  const root = document.getElementById("root");
+  root.style.height = "350px";
+  await settle();
+  const host = el.getBoundingClientRect();
+  el.showCommitMenu(sha(1), 300, 250, "commit 1", Array.from({ length: 20 }, (_, i) => ({
+    id: "item" + i, label: "Item " + i, icon: "git-commit",
+  })));
+  await settle();
+  const menu = $(".gh-commit-menu").getBoundingClientRect();
+  notes.menuBottom = Math.round(menu.bottom); notes.hostBottom = Math.round(host.bottom);
+  expect(menu.bottom > host.bottom + 20, "with no floor the menu may run below the graph (" + Math.round(menu.bottom) + " vs " + Math.round(host.bottom) + ")");
+  expect(menu.bottom <= window.innerHeight, "…and still fits the window");
+`;
+
+test("graph menus may cover the page below the graph when the host sets no floor", { skip: !CHROME && "no Chrome on this machine" }, async () => {
+  const v = await runInChrome(CHROME!, GRAPH, MOUNT_GRAPH + NO_FLOOR_SCRIPT, { css: CSS_GRAPH, width: 1100, height: 700 });
   assert.deepEqual(v.fails, [], v.fails.join("\n"));
 });
 

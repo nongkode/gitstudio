@@ -12,13 +12,12 @@
 // engine, and writes back through the same stageContent primitive.
 
 import {
-  computeChangeBlocks,
   rangesToStage,
   rangesToUnstage,
   sameBlock,
   type ChangeBlock,
 } from "@gitstudio/engine/staging/blockStaging";
-import { computeHunks, applySelectedChanges } from "@gitstudio/engine/staging/applyLineChanges";
+import { stagingMath } from "./stagingMath";
 import type { StagingProvider } from "./StagingProvider";
 import * as l10n from "@vscode/l10n";
 
@@ -60,7 +59,7 @@ export function isStageableText(text: string): boolean {
 }
 
 /** What the two sides of the tick model are computed from. */
-interface Baselines {
+export interface Baselines {
   head: string;
   index: string;
 }
@@ -70,8 +69,12 @@ interface Baselines {
  *
  * A path with no index entry reads as "" — which is correct for a brand-new
  * file, where the whole thing is one unstaged block against an empty baseline.
+ *
+ * Exported for a caller that repaints on every pause in typing (the editor
+ * gutter, #115): typing moves neither HEAD nor the index, so it reads these
+ * once and hands them to `changeBlocksFrom` until git says otherwise.
  */
-async function baselines(host: BlockStagingHost, rel: string): Promise<Baselines> {
+export async function readBaselines(host: BlockStagingHost, rel: string): Promise<Baselines> {
   const [head, index] = await Promise.all([
     host.staging.headContent(rel),
     host.staging.indexContent(rel),
@@ -95,11 +98,24 @@ export async function listChangeBlocks(
   if (!isStageableText(workingText)) {
     return [];
   }
-  const { head, index } = await baselines(host, rel);
-  if (!isStageableText(head) || !isStageableText(index)) {
+  return changeBlocksFrom(await readBaselines(host, rel), workingText);
+}
+
+/**
+ * listChangeBlocks over baselines already read (readBaselines). The diffs run
+ * where stagingMath() runs them — off the caller's thread once a host installs
+ * a worker. `key` lets a newer job for the same thing supersede this one.
+ */
+export async function changeBlocksFrom(
+  baselines: Baselines,
+  workingText: string,
+  key?: string,
+): Promise<ChangeBlock[]> {
+  const { head, index } = baselines;
+  if (!isStageableText(workingText) || !isStageableText(head) || !isStageableText(index)) {
     return [];
   }
-  return computeChangeBlocks(head, index, workingText);
+  return stagingMath().changeBlocks(head, index, workingText, key);
 }
 
 /** What a refused write says, and why the caller should not treat it as failure. */
@@ -136,33 +152,34 @@ export async function setBlockStaged(
   if (!isStageableText(workingText)) {
     return { ok: false, expected: true, stderr: NOT_STAGEABLE };
   }
-  const { head, index } = await baselines(host, rel);
+  const { head, index } = await readBaselines(host, rel);
   if (!isStageableText(head) || !isStageableText(index)) {
     return { ok: false, expected: true, stderr: NOT_STAGEABLE };
   }
-  const current = computeChangeBlocks(head, index, workingText);
+  const math = stagingMath();
+  const current = await math.changeBlocks(head, index, workingText);
   const match = current.find((b) => sameBlock(b, block));
   if (!match) {
     return { ok: false, expected: true, stderr: GONE };
   }
 
   if (staged) {
-    const ranges = rangesToStage(match, computeHunks(index, workingText));
+    const ranges = rangesToStage(match, await math.hunks(index, workingText));
     if (ranges.length === 0) {
       // Already fully staged — the tick and the index agree, so there is
       // nothing to do and nothing to report.
       return { ok: true, stderr: "" };
     }
-    const content = applySelectedChanges(index, workingText, ranges);
+    const content = await math.apply(index, workingText, ranges);
     const r = await host.staging.stageContent(rel, content);
     return { ok: r.ok, stderr: r.stderr };
   }
 
-  const ranges = rangesToUnstage(match, computeHunks(index, head));
+  const ranges = rangesToUnstage(match, await math.hunks(index, head));
   if (ranges.length === 0) {
     return { ok: true, stderr: "" };
   }
-  const content = applySelectedChanges(index, head, ranges);
+  const content = await math.apply(index, head, ranges);
 
   // Rolling the last staged block of an ADDED file back to HEAD leaves ""
   // content — but writing an empty blob would leave a zero-length file staged
