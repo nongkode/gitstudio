@@ -54,8 +54,8 @@ Users of the extension point: Git Starter
 check-types`, `npm run package` and `npx @vscode/vsce package --no-dependencies`
 in `apps/extension`, writes `gitstudio-<version>.vsix` and undoes the stamp.
 (Full `npm ci` without `--ignore-scripts` pulls electron etc. for the desktop
-app and is not needed for the extension.) Built OK on upstream ext 1.19.0
-(upstream v2.6.0 7192ca7), check-types clean.
+app and is not needed for the extension.) Now based on upstream extension
+1.28.0 (upstream `main` 7e7e1669).
 
 **Version of a fork build: `yy.mdd.hmm`** (Bangkok time, no leading zeros,
 e.g. `26.1015.1251`), the same scheme as Git Starter and TIA Portal Tools. It
@@ -69,12 +69,26 @@ The extension id stays `gitstudio.gitstudio`: after installing the fork's vsix
 keep **Auto Update off** for GitStudio (a vsix install is pinned already), or
 the Marketplace build replaces it.
 
-On the owner's PC: the clone in `C:\Users\VM\Desktop\VS Code Tools\`. Work only
-there; other folders on the Desktop belong to other projects.
+On the owner's PC: the clone is `C:\Users\IIoT\Desktop\Claude\gitstudio`. Work only
+in it (or a git worktree of it); other folders belong to other projects.
+
+## Test
+
+`npm ci --ignore-scripts`, then `npm run verify` (what CI runs). On Windows the
+translation step cannot start `npx` by itself; install the extractor first:
+`npm i --no-save --ignore-scripts @vscode/l10n-dev@0.0.35`.
+
+The extension point's tests are `apps/extension/test/extensionActions.test.ts`;
+`test/vscodeStub.cjs` carries a working `EventEmitter` for them and for the
+tests that load the Changes view.
+
+## Updating from upstream
+
+`git remote add upstream https://github.com/GitStudioHQ/gitstudio.git`, keep a
+backup branch, rebase `extension-actions` onto `upstream/main`, and merge
+`upstream/main` into `main` (`main` also holds the board files).
 
 ## Ideas not done yet
 
 - Offer the extension point upstream (PR to GitStudioHQ/gitstudio) once it has
   been used for a while.
-- Tests for `extensionActions.ts` (condition evaluation, `beforeCommit`
-  cancel / message / push handling).
