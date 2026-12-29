@@ -33,6 +33,7 @@
  *   "myext.export", { visible, badge, label, tooltip, disabled }).
  */
 import * as vscode from "vscode";
+import { failed } from "../ui/notify";
 
 export type ActionSlot = "noRepo" | "commit" | "toolbar";
 
@@ -291,7 +292,7 @@ export class ExtensionActions implements vscode.Disposable {
       await vscode.commands.executeCommand(a.command, ctx);
     } catch (err) {
       void vscode.window.showErrorMessage(
-        `GitStudio: "${a.label}" (${a.extensionId}) failed: ${err instanceof Error ? err.message : String(err)}`,
+        failed(`"${a.label}" (${a.extensionId})`, err instanceof Error ? err.message : String(err)),
       );
     }
   }
@@ -317,7 +318,7 @@ export class ExtensionActions implements vscode.Disposable {
         });
       } catch (err) {
         const pick = await vscode.window.showErrorMessage(
-          `GitStudio: the commit step of ${h.extensionId} failed: ${err instanceof Error ? err.message : String(err)}`,
+          failed(`The commit step of ${h.extensionId}`, err instanceof Error ? err.message : String(err)),
           { modal: true },
           "Commit anyway",
         );
