@@ -33,6 +33,7 @@
  *   "myext.export", { visible, badge, label, tooltip, disabled }).
  */
 import * as vscode from "vscode";
+import { promptConfirm } from "../ui/dialogs";
 import { failed } from "../ui/notify";
 
 export type ActionSlot = "noRepo" | "commit" | "toolbar";
@@ -146,18 +147,23 @@ export class ExtensionActions implements vscode.Disposable {
   private readonly states = new Map<string, ActionState>();
   private facts: ViewFacts = { hasRepo: false, hasChanges: false, hasStaged: false };
   private clipboardGitUrl = false;
-  private readonly changed = new vscode.EventEmitter<void>();
+  // Own listener set, not vscode.EventEmitter: the shared instance below is built
+  // at import, before a test's stand-in for vscode need offer one.
+  private readonly listeners = new Set<() => void>();
   /** Fires when what the view should show may have changed. */
-  readonly onDidChange = this.changed.event;
-  private readonly disposables: vscode.Disposable[] = [this.changed];
+  readonly onDidChange = (listener: () => void): { dispose(): void } => {
+    this.listeners.add(listener);
+    return { dispose: () => void this.listeners.delete(listener) };
+  };
+  private readonly disposables: { dispose(): void }[] = [{ dispose: () => this.listeners.clear() }];
 
   readonly api: ExtensionActionsApi = {
     setState: (id, state) => {
       const prev = this.states.get(id) ?? {};
       this.states.set(id, { ...prev, ...state });
-      this.changed.fire();
+      this.fire();
     },
-    refresh: () => this.changed.fire(),
+    refresh: () => this.fire(),
   };
 
   start(): vscode.Disposable {
@@ -165,7 +171,7 @@ export class ExtensionActions implements vscode.Disposable {
     this.disposables.push(
       vscode.extensions.onDidChange(() => {
         this.scan();
-        this.changed.fire();
+        this.fire();
       }),
       vscode.window.onDidChangeWindowState((s) => {
         if (s.focused) void this.checkClipboard();
@@ -173,6 +179,10 @@ export class ExtensionActions implements vscode.Disposable {
     );
     void this.checkClipboard();
     return this;
+  }
+
+  private fire(): void {
+    for (const listener of this.listeners) listener();
   }
 
   /** Reads every installed extension's contributions. */
@@ -231,7 +241,7 @@ export class ExtensionActions implements vscode.Disposable {
     }
     if (has !== this.clipboardGitUrl) {
       this.clipboardGitUrl = has;
-      this.changed.fire();
+      this.fire();
     }
   }
 
@@ -317,12 +327,13 @@ export class ExtensionActions implements vscode.Disposable {
           push,
         });
       } catch (err) {
-        const pick = await vscode.window.showErrorMessage(
-          failed(`The commit step of ${h.extensionId}`, err instanceof Error ? err.message : String(err)),
-          { modal: true },
-          "Commit anyway",
-        );
-        if (pick !== "Commit anyway") return undefined;
+        const anyway = await promptConfirm({
+          title: "Commit anyway?",
+          message: failed(`The commit step of ${h.extensionId}`, err instanceof Error ? err.message : String(err)),
+          confirmLabel: "Commit anyway",
+          danger: true,
+        });
+        if (!anyway) return undefined;
         continue;
       }
       if (r?.action === "cancel") return undefined;

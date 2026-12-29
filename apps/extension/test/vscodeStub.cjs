@@ -79,20 +79,4 @@ for (const name of [
   Object.setPrototypeOf(api[name], anything(name));
 }
 
-// Modified for the nongkode/gitstudio fork: an EventEmitter that really fires
-// (contrib/extensionActions builds one at load).
-api.EventEmitter = class {
-  listeners = new Set();
-  event = (listener) => {
-    this.listeners.add(listener);
-    return new Disposable(() => this.listeners.delete(listener));
-  };
-  fire(value) {
-    for (const listener of this.listeners) listener(value);
-  }
-  dispose() {
-    this.listeners.clear();
-  }
-};
-
 module.exports = new Proxy(api, { get: (t, p) => (p in t ? t[p] : anything(`vscode.${String(p)}`)) });

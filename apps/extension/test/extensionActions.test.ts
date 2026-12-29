@@ -16,11 +16,12 @@ resolver._resolveFilename = function (request: unknown, ...rest: unknown[]) {
 
 /* eslint-disable @typescript-eslint/no-require-imports -- loaded after the stand-in is in place */
 const vscode = require("vscode");
+const { registerDialogHost } = require("../src/ui/dialogs") as typeof import("../src/ui/dialogs");
 const { ExtensionActions } = require("../src/contrib/extensionActions") as typeof import("../src/contrib/extensionActions");
 /* eslint-enable @typescript-eslint/no-require-imports */
 
 let clipboard = "";
-let errorAnswer: string | undefined;
+let confirmed = false;
 let calls: { command: string; arg: any }[] = [];
 let results: Record<string, (arg: any) => unknown> = {};
 
@@ -28,12 +29,12 @@ vscode.commands.executeCommand = async (command: string, arg: unknown) => {
   calls.push({ command, arg });
   return results[command]?.(arg);
 };
-vscode.window.showErrorMessage = async () => errorAnswer;
+registerDialogHost({ show: async () => (confirmed ? { value: "ok" } : undefined) });
 vscode.env.clipboard = { readText: async () => clipboard };
 
 beforeEach(() => {
   clipboard = "";
-  errorAnswer = undefined;
+  confirmed = false;
   calls = [];
   results = {};
 });
@@ -139,6 +140,6 @@ test("a failing handler cancels unless the user commits anyway", async () => {
   };
   const x = load([], handlers);
   assert.equal(await x.beforeCommit(ctx), undefined);
-  errorAnswer = "Commit anyway";
+  confirmed = true;
   assert.deepEqual(await x.beforeCommit(ctx), { message: "original", push: false });
 });
