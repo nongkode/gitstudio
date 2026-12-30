@@ -13,6 +13,7 @@ The owner may say "ป้ายสถานะ". That means this field, not a la
 | `กำลังทำ`      | Someone is really working on it now                              | Work actually starts, not before                                   |
 | `รอรีวิว`       | Work finished, waiting for the owner's check; issue still open   | You finish; tell the owner what you did                            |
 | `เสร็จแล้ว`     | Owner confirmed it is really done                                | Owner says "ผ่าน" or "ปิดได้": close the issue, the system sets it     |
+| `ยกเลิก`       | Dropped, will not be done                                        | Owner says "ยกเลิก": set it, the system closes the issue              |
 
 - When the owner says it, change the status right away and say so in a few words. Do not ask first.
 - Ask back only when the owner's words could mean more than one status, e.g. "พร้อม หมายถึง พร้อมทำ ใช่ไหม".
